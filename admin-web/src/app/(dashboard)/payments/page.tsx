@@ -64,6 +64,21 @@ interface PendingInstallmentItem {
   status: string;
 }
 
+interface PaymentAttemptItem {
+  id: string;
+  customer_id: string;
+  customer_name: string;
+  customer_code: string;
+  installment_number: number;
+  amount: number;
+  status: string;
+  gateway_status: string | null;
+  razorpay_order_id: string | null;
+  razorpay_payment_id: string | null;
+  reconciliation_notes: string | null;
+  created_at: string;
+}
+
 export default function PaymentsPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [methodFilter, setMethodFilter] = useState('ALL');
@@ -74,6 +89,7 @@ export default function PaymentsPage() {
   // Live state
   const [payments, setPayments] = useState<PaymentItem[]>([]);
   const [pendingInstallments, setPendingInstallments] = useState<PendingInstallmentItem[]>([]);
+  const [paymentAttempts, setPaymentAttempts] = useState<PaymentAttemptItem[]>([]);
   const [thisMonthPaidCount, setThisMonthPaidCount] = useState(0);
   const [thisMonthCollectedAmount, setThisMonthCollectedAmount] = useState(0);
   const [totalEligibleCount, setTotalEligibleCount] = useState(0);
@@ -126,7 +142,7 @@ export default function PaymentsPage() {
 
       if (paymentsErr) throw paymentsErr;
 
-      // 2. Fetch Current Month Installments for Collection Section
+      // 2. Fetch Due Installments for Collection Section (up to current month, ascending by installment_number)
       const { data: currentMonthInstallmentsRes, error: currentMonthErr } = await supabase
         .from('scheme_installments')
         .select(`
@@ -142,7 +158,9 @@ export default function PaymentsPage() {
             id,
             scheme_code,
             status,
-            total_installments
+            total_installments,
+            start_month,
+            end_month
           ),
           customers (
             id,
@@ -151,8 +169,8 @@ export default function PaymentsPage() {
             phone_number
           )
         `)
-        .eq('calendar_month', currentMonthStr)
-        .order('due_date', { ascending: true });
+        .lte('calendar_month', currentMonthStr)
+        .order('installment_number', { ascending: true });
 
       if (currentMonthErr) throw currentMonthErr;
 
@@ -218,29 +236,90 @@ export default function PaymentsPage() {
         (item) => item.schemes?.status === 'ACTIVE'
       );
 
-      // Current Month Pending Installments
-      const mappedPending: PendingInstallmentItem[] = activeCurrentMonth
+      // Pending Installments: Prioritize earliest pending installment per scheme
+      // (ensuring sequential payment rule is respected in pending list)
+      const pendingByScheme = new Map<string, typeof activeCurrentMonth[0]>();
+      activeCurrentMonth
         .filter((item) => item.status === 'PENDING')
-        .map((item) => ({
-          id: item.id,
-          scheme_id: item.scheme_id,
-          customer_id: item.customer_id,
-          customer_name: item.customers?.full_name || 'Customer',
-          customer_code: item.customers?.customer_code || 'RJ-CUST',
-          phone_number: item.customers?.phone_number || '—',
-          scheme_code: item.schemes?.scheme_code || 'RJ-SCH',
-          installment_number: item.installment_number,
-          total_installments: item.schemes?.total_installments || 12,
-          amount: Number(item.installment_amount) || 1000,
-          due_date: item.due_date,
-          calendar_month: item.calendar_month,
-          status: item.status,
-        }));
+        .forEach((item) => {
+          if (!pendingByScheme.has(item.scheme_id)) {
+            pendingByScheme.set(item.scheme_id, item);
+          }
+        });
+
+      const mappedPending: PendingInstallmentItem[] = Array.from(pendingByScheme.values()).map((item) => ({
+        id: item.id,
+        scheme_id: item.scheme_id,
+        customer_id: item.customer_id,
+        customer_name: item.customers?.full_name || 'Customer',
+        customer_code: item.customers?.customer_code || 'RJ-CUST',
+        phone_number: item.customers?.phone_number || '—',
+        scheme_code: item.schemes?.scheme_code || 'RJ-SCH',
+        installment_number: item.installment_number,
+        total_installments: item.schemes?.total_installments || 12,
+        amount: Number(item.installment_amount) || 1000,
+        due_date: item.due_date,
+        calendar_month: item.calendar_month,
+        status: item.status,
+      }));
 
       setPendingInstallments(mappedPending);
 
-      // Collection metrics
-      const paidItems = activeCurrentMonth.filter((item) => item.status === 'PAID');
+      // 3. Fetch Online Payment Attempts (Production-safe query using base payment_attempts columns)
+      const { data: attemptsRes } = await supabase
+        .from('payment_attempts')
+        .select(`
+          id,
+          customer_id,
+          scheme_id,
+          installment_number,
+          amount,
+          status,
+          razorpay_payment_id,
+          reconciliation_notes,
+          created_at,
+          customers (
+            full_name,
+            customer_code
+          )
+        `)
+        .order('created_at', { ascending: false })
+        .limit(50);
+
+      const rawAttempts = (attemptsRes || []) as unknown as Array<{
+        id: string;
+        customer_id: string;
+        installment_number: number;
+        amount: number;
+        status: string;
+        gateway_status?: string | null;
+        razorpay_order_id?: string | null;
+        razorpay_payment_id: string | null;
+        reconciliation_notes: string | null;
+        created_at: string;
+        customers?: { full_name: string; customer_code: string };
+      }>;
+
+      const mappedAttempts: PaymentAttemptItem[] = rawAttempts.map((a) => ({
+        id: a.id,
+        customer_id: a.customer_id,
+        customer_name: a.customers?.full_name || 'Customer',
+        customer_code: a.customers?.customer_code || 'RJ-CUST',
+        installment_number: a.installment_number,
+        amount: Number(a.amount) || 1000,
+        status: a.status,
+        gateway_status: a.gateway_status || null,
+        razorpay_order_id: a.razorpay_order_id || null,
+        razorpay_payment_id: a.razorpay_payment_id,
+        reconciliation_notes: a.reconciliation_notes,
+        created_at: a.created_at,
+      }));
+
+      setPaymentAttempts(mappedAttempts);
+
+      // Collection metrics for current calendar month
+      const currentMonthActive = activeCurrentMonth.filter((item) => item.calendar_month === currentMonthStr);
+      const paidItems = currentMonthActive.filter((item) => item.status === 'PAID');
       const paidCount = paidItems.length;
       const collectedAmount = paidItems.reduce(
         (acc, item) => acc + (Number(item.installment_amount) || 1000),
@@ -249,7 +328,7 @@ export default function PaymentsPage() {
 
       setThisMonthPaidCount(paidCount);
       setThisMonthCollectedAmount(collectedAmount);
-      setTotalEligibleCount(activeCurrentMonth.length);
+      setTotalEligibleCount(currentMonthActive.length);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to fetch payment records.';
       setErrorMessage(msg);
@@ -265,10 +344,6 @@ export default function PaymentsPage() {
 
   // Handle Record Payment for a specific Pending Customer
   const handleRecordForPending = (item: PendingInstallmentItem) => {
-    const paidMonths = item.installment_number - 1;
-    const paidAmount = paidMonths * 1000;
-    const remainingAmount = (item.total_installments - paidMonths) * 1000;
-
     setSelectedCustomerProp({
       id: item.customer_code,
       name: item.customer_name,
@@ -276,12 +351,15 @@ export default function PaymentsPage() {
       schemeName: item.scheme_code,
     });
 
+    // Provide initial preselected scheme props; RecordInstallmentDrawer authoritatively
+    // queries all scheme installments from Supabase and clamps to the earliest unpaid installment
+    // enforcing the sequential payment rule.
     setSelectedSchemeProp({
       id: item.scheme_id,
-      paidMonths,
+      paidMonths: 0,
       totalMonths: item.total_installments,
-      paidAmount,
-      remainingAmount,
+      paidAmount: 0,
+      remainingAmount: item.total_installments * 1000,
       bonusAmount: 1000,
       eligibleValue: 13000,
       currentInstallmentNumber: item.installment_number,
@@ -771,6 +849,112 @@ export default function PaymentsPage() {
         </div>
       </div>
 
+      {/* ========================================================================= */}
+      {/* SECTION 3: ONLINE GATEWAY ATTEMPTS (RAZORPAY) */}
+      {/* ========================================================================= */}
+      <div className="space-y-4 pt-4">
+        <div className="border-b border-slate-200/80 pb-3">
+          <h2 className="text-xl font-bold font-serif-luxury text-slate-900 flex items-center gap-2">
+            <span>Online Gateway Transactions</span>
+            <span className="text-xs font-sans font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+              Razorpay Standard Checkout
+            </span>
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            Audit log of online orders, cryptographic signature verifications, and reconciliation attempts.
+          </p>
+        </div>
+
+        <div className="luxury-card overflow-hidden shadow-xs border border-slate-200/80">
+          {isLoading ? (
+            <div className="p-12 text-center text-slate-500 flex flex-col items-center justify-center gap-3">
+              <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
+              <p className="text-sm font-medium">Loading online transactions...</p>
+            </div>
+          ) : paymentAttempts.length === 0 ? (
+            <div className="p-12 text-center text-slate-500">
+              <Smartphone className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+              <p className="text-base font-semibold text-slate-700">No online payment attempts recorded</p>
+              <p className="text-xs text-slate-400 mt-1">
+                Online orders initiated via customer app or test suites will appear here.
+              </p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/75 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                    <th className="py-3.5 px-5">Customer</th>
+                    <th className="py-3.5 px-5">Order ID / Gateway Ref</th>
+                    <th className="py-3.5 px-5">Installment</th>
+                    <th className="py-3.5 px-5">Amount</th>
+                    <th className="py-3.5 px-5">Initiated At</th>
+                    <th className="py-3.5 px-5">Status</th>
+                    <th className="py-3.5 px-5">Audit Notes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {paymentAttempts.map((attempt) => (
+                    <tr key={attempt.id} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="py-4 px-5">
+                        <Link
+                          href={`/customers/${attempt.customer_id}`}
+                          className="font-bold text-slate-900 hover:text-blue-600"
+                        >
+                          {attempt.customer_name}
+                        </Link>
+                        <div className="text-[11px] text-slate-500 font-mono">{attempt.customer_code}</div>
+                      </td>
+                      <td className="py-4 px-5">
+                        <div className="font-mono text-slate-800 text-[11px] font-semibold">
+                          {attempt.razorpay_order_id || attempt.id.slice(0, 13)}
+                        </div>
+                        {attempt.razorpay_payment_id && (
+                          <div className="text-[10px] text-emerald-600 font-mono">
+                            Ref: {attempt.razorpay_payment_id}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-4 px-5 font-semibold text-slate-700">
+                        #{attempt.installment_number}
+                      </td>
+                      <td className="py-4 px-5 font-bold text-slate-900">
+                        {formatCurrency(attempt.amount)}
+                      </td>
+                      <td className="py-4 px-5 text-slate-500">
+                        <div>{formatDate(attempt.created_at)}</div>
+                        <div className="text-[10px] text-slate-400">{formatTime(attempt.created_at)}</div>
+                      </td>
+                      <td className="py-4 px-5">
+                        {attempt.status === 'PAID' ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                            PAID
+                          </span>
+                        ) : attempt.status === 'FAILED' ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-700 bg-rose-50 px-2.5 py-0.5 rounded-full border border-rose-200">
+                            <AlertCircle className="w-3 h-3 text-rose-600" />
+                            FAILED
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 bg-blue-50 px-2.5 py-0.5 rounded-full border border-blue-200">
+                            <Clock className="w-3 h-3 text-blue-600" />
+                            {attempt.gateway_status || attempt.status}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-4 px-5 text-slate-500 max-w-[200px] truncate" title={attempt.reconciliation_notes || ''}>
+                        {attempt.reconciliation_notes || '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Record Installment Slide-Over Drawer */}
       <RecordInstallmentDrawer
         isOpen={showRecordModal}
@@ -779,6 +963,9 @@ export default function PaymentsPage() {
         scheme={selectedSchemeProp}
         onSuccess={() => {
           setShowRecordModal(false);
+          fetchPaymentsData();
+        }}
+        onSchemeUpdated={() => {
           fetchPaymentsData();
         }}
       />

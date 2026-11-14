@@ -28,7 +28,7 @@ import {
   Trash2,
   PlusCircle,
 } from 'lucide-react';
-import { formatCurrency, formatDate } from '@/lib/formatters';
+import { formatCurrency, formatDate, formatMonthYear } from '@/lib/formatters';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 import RecordInstallmentDrawer from '@/components/modals/RecordInstallmentDrawer';
 import EditCustomerModal from '@/components/modals/EditCustomerModal';
@@ -36,6 +36,7 @@ import ResetPasswordModal from '@/components/modals/ResetPasswordModal';
 import DeleteCustomerModal from '@/components/modals/DeleteCustomerModal';
 import EnrollSchemeModal from '@/components/modals/EnrollSchemeModal';
 import FamilyAccessCard from '@/components/customers/FamilyAccessCard';
+import { adminUpdateSchemeStartMonth } from '@/lib/supabase/rpc';
 
 interface CustomerDetailPageProps {
   params: Promise<{ id: string }>;
@@ -197,6 +198,7 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isEnrollModalOpen, setIsEnrollModalOpen] = useState(false);
   const [familyRefreshKey, setFamilyRefreshKey] = useState(0);
+  const [isSwitchingStartMonth, setIsSwitchingStartMonth] = useState(false);
 
   // 1. Isolated Schemes Fetcher with Pre-Migration Schema Fallback
   const fetchSchemesForCustomer = useCallback(async (custUuid: string) => {
@@ -346,6 +348,47 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
     setNotFound(false);
     fetchCustomerDetails();
   }, [fetchCustomerDetails]);
+
+  const handleSwitchStartMonth = async (targetScheme: SchemeData, explicitTargetMonth?: string) => {
+    if (!targetScheme || !customer || isSwitchingStartMonth) return;
+    let targetMonth = explicitTargetMonth;
+    if (!targetMonth) {
+      const isCurrentOct = targetScheme.start_month.startsWith('2026-10');
+      targetMonth = isCurrentOct ? '2026-11-01' : '2026-10-01';
+    }
+
+    const [year, month] = targetMonth.split('-').map(Number);
+    const startDate = new Date(year, month - 1, 1);
+    const endDate = new Date(year, month - 1 + 11, 1);
+    const startStr = startDate.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+    const endStr = endDate.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+
+    if (
+      !window.confirm(
+        `Switch scheme ${targetScheme.scheme_code} schedule to ${startStr} – ${endStr}?\n\nThis will realign all 12 installments.`
+      )
+    ) {
+      return;
+    }
+
+    setIsSwitchingStartMonth(true);
+    try {
+      const res = await adminUpdateSchemeStartMonth({
+        p_scheme_id: targetScheme.id,
+        p_new_start_month: targetMonth,
+      });
+
+      if (res.error) {
+        alert(`Failed to update start month: ${res.error}`);
+      } else {
+        await fetchSchemesForCustomer(customer.id);
+      }
+    } catch (err: unknown) {
+      alert(`Error: ${err instanceof Error ? err.message : 'Failed to switch start month.'}`);
+    } finally {
+      setIsSwitchingStartMonth(false);
+    }
+  };
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -739,6 +782,46 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
                   <span>Started {formatDate(scheme.start_month)}</span>
                   <span>Matures {formatDate(scheme.end_month)}</span>
                 </div>
+
+                {paidCount === 0 && (
+                  <div className="mt-3 p-3.5 rounded-xl bg-blue-50/80 border border-blue-200">
+                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                      <div>
+                        <span className="text-[11px] font-bold text-blue-900 block font-mono">
+                          Schedule: {formatMonthYear(scheme.start_month)} – {formatMonthYear(scheme.end_month)} (12 Installments)
+                        </span>
+                        <span className="text-[10px] text-blue-700">
+                          Zero payments recorded. Staff may reconfigure the scheme start month before payments begin.
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {[
+                          { value: '2026-10-01', label: 'Oct 2026' },
+                          { value: '2026-11-01', label: 'Nov 2026' },
+                          { value: '2026-12-01', label: 'Dec 2026' },
+                          { value: '2027-01-01', label: 'Jan 2027' },
+                        ].map((opt) => {
+                          const isActive = scheme.start_month.startsWith(opt.value.slice(0, 7));
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => !isActive && handleSwitchStartMonth(scheme, opt.value)}
+                              disabled={isActive || isSwitchingStartMonth}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition shrink-0 cursor-pointer border ${
+                                isActive
+                                  ? 'bg-blue-600 text-white border-blue-600 cursor-default shadow-2xs font-bold'
+                                  : 'bg-white border-blue-300 text-blue-700 hover:bg-blue-50'
+                              }`}
+                            >
+                              {isActive ? `✓ ${opt.label}` : `Set ${opt.label}`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Metric Cubes */}
@@ -905,6 +988,9 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
           }}
           onSuccess={() => {
             setIsRecordDrawerOpen(false);
+            fetchCustomerDetails();
+          }}
+          onSchemeUpdated={() => {
             fetchCustomerDetails();
           }}
         />

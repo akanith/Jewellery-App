@@ -498,3 +498,42 @@ export async function getCustomerFamilyContext(
     return { data: null, error: message };
   }
 }
+
+export interface AdminUpdateSchemeStartMonthResult {
+  success: boolean;
+  scheme_id: string;
+  scheme_code?: string;
+  old_start_month?: string;
+  new_start_month?: string;
+  new_end_month?: string;
+  message?: string;
+}
+
+/**
+ * Updates scheme start month (Option A vs Option B) for a scheme with zero paid installments.
+ * Invokes SECURITY DEFINER procedure public.admin_update_scheme_start_month(...).
+ */
+export async function adminUpdateSchemeStartMonth(params: {
+  p_scheme_id: string;
+  p_new_start_month: string;
+}): Promise<RpcResponse<AdminUpdateSchemeStartMonthResult>> {
+  const guard = checkMaintenanceGuard<AdminUpdateSchemeStartMonthResult>('adminUpdateSchemeStartMonth');
+  if (guard) return guard;
+
+  try {
+    const supabase = getSupabaseBrowserClient();
+    const { data, error } = await supabase.rpc('admin_update_scheme_start_month', {
+      p_scheme_id: params.p_scheme_id,
+      p_new_start_month: params.p_new_start_month,
+    });
+
+    if (error) {
+      return { data: null, error: error.message };
+    }
+
+    return { data: data as unknown as AdminUpdateSchemeStartMonthResult, error: null };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Unable to update scheme start month.';
+    return { data: null, error: message };
+  }
+}

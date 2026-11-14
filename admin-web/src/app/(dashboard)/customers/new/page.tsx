@@ -91,8 +91,25 @@ export default function NewCustomerPage() {
     };
   }, [phoneNumber]);
 
-  // Scheme Start Month Selection (Defaults to October 2026 for Diwali Scheme Launch)
-  const [schemeStartMonth, setSchemeStartMonth] = useState('2026-10');
+  // Helper to resolve current calendar month in Asia/Kolkata
+  const getKolkataCurrentMonth = (): string => {
+    try {
+      const formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+      });
+      return formatter.format(new Date()); // e.g. "2026-11"
+    } catch {
+      const now = new Date();
+      const yr = now.getFullYear();
+      const mo = String(now.getMonth() + 1).padStart(2, '0');
+      return `${yr}-${mo}`;
+    }
+  };
+
+  // Scheme Start Month Selection (Defaults to current calendar month in Asia/Kolkata)
+  const [schemeStartMonth, setSchemeStartMonth] = useState<string>(getKolkataCurrentMonth);
 
   // Scheme Calculations
   const todayDate = useMemo(() => new Date(), []);
@@ -102,21 +119,56 @@ export default function NewCustomerPage() {
     year: 'numeric',
   });
 
-  const { firstDueDateFormatted, maturityDateFormatted } = useMemo(() => {
+  const {
+    startMonthFormatted,
+    endMonthFormatted,
+    scheduleRangeFormatted,
+    firstDueDateFormatted,
+    maturityDateFormatted,
+    scheduleMonths,
+  } = useMemo(() => {
+    if (!schemeStartMonth || !schemeStartMonth.includes('-')) {
+      return {
+        startMonthFormatted: '—',
+        endMonthFormatted: '—',
+        scheduleRangeFormatted: '—',
+        firstDueDateFormatted: '—',
+        maturityDateFormatted: '—',
+        scheduleMonths: [],
+      };
+    }
     const [year, month] = schemeStartMonth.split('-').map(Number);
-    const firstDue = new Date(year, month, 0);
-    const maturity = new Date(year, month - 1 + 11, 1);
+    const startDate = new Date(year, month - 1, 1);
+    const firstDue = new Date(year, month, 0); // Last day of first month
+    const endDate = new Date(year, month - 1 + 11, 1); // 12th installment month
+    const maturityDate = new Date(year, month - 1 + 12, 1); // Completion / maturity month
+
+    const startLabel = startDate.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+    const endLabel = endDate.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+
+    const months: Array<{ installmentNumber: number; label: string }> = [];
+    for (let i = 0; i < 12; i++) {
+      const d = new Date(year, month - 1 + i, 1);
+      months.push({
+        installmentNumber: i + 1,
+        label: d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' }),
+      });
+    }
 
     return {
+      startMonthFormatted: startLabel,
+      endMonthFormatted: endLabel,
+      scheduleRangeFormatted: `${startLabel} – ${endLabel}`,
       firstDueDateFormatted: firstDue.toLocaleDateString('en-IN', {
         day: '2-digit',
         month: '2-digit',
         year: 'numeric',
       }),
-      maturityDateFormatted: maturity.toLocaleDateString('en-IN', {
+      maturityDateFormatted: maturityDate.toLocaleDateString('en-IN', {
         month: 'long',
         year: 'numeric',
       }),
+      scheduleMonths: months,
     };
   }, [schemeStartMonth]);
 
@@ -573,21 +625,72 @@ export default function NewCustomerPage() {
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
-                  Scheme Start Month
-                </label>
-                <select
-                  value={schemeStartMonth}
-                  onChange={(e) => setSchemeStartMonth(e.target.value)}
-                  className="w-full px-3.5 py-2.5 bg-white border border-blue-200 rounded-xl text-sm font-semibold text-blue-950 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 shadow-2xs cursor-pointer"
-                >
-                  <option value="2026-10">October 2026 (Diwali Scheme Start — Month 1)</option>
-                  <option value="2026-11">November 2026 (Current Month — Month 1)</option>
-                </select>
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Select October 2026 for customers whose Diwali savings scheme started in October and are entering past payments.
+              <div className="sm:col-span-2">
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="joiningMonth" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                    Scheme Joining Month <span className="text-rose-500">*</span>
+                  </label>
+                  <span className="text-[11px] font-mono font-bold text-blue-700 bg-blue-50 px-2.5 py-0.5 rounded-full border border-blue-200">
+                    Schedule: {scheduleRangeFormatted} (12 Installments)
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="joiningMonth"
+                    type="month"
+                    required
+                    value={schemeStartMonth}
+                    onChange={(e) => setSchemeStartMonth(e.target.value)}
+                    className="flex-1 px-3.5 py-2.5 bg-white border border-blue-200 rounded-xl text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 shadow-2xs cursor-pointer"
+                  />
+
+                  {/* Quick-Select Common Scheme Months */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 sm:pt-0">
+                    {[
+                      { value: '2026-10', label: 'Oct 2026' },
+                      { value: '2026-11', label: 'Nov 2026' },
+                      { value: '2026-12', label: 'Dec 2026' },
+                      { value: '2027-01', label: 'Jan 2027' },
+                    ].map((m) => (
+                      <button
+                        key={m.value}
+                        type="button"
+                        onClick={() => setSchemeStartMonth(m.value)}
+                        className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer border ${
+                          schemeStartMonth === m.value
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                            : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border-slate-200'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-slate-500 mt-1.5">
+                  The savings schedule automatically generates 12 consecutive months starting from <strong>{startMonthFormatted}</strong> (Installment #1) through <strong>{endMonthFormatted}</strong> (Installment #12).
                 </p>
+
+                {/* 12-Month Schedule Visual Preview */}
+                <div className="mt-3 p-3 bg-slate-50/80 rounded-xl border border-slate-200">
+                  <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-2 flex items-center justify-between">
+                    <span>Generated 12-Month Installment Sequence</span>
+                    <span className="text-emerald-700 font-mono">₹1,000 / month • ₹12,000 total + ₹1,000 bonus</span>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-1.5">
+                    {scheduleMonths.map((m) => (
+                      <div
+                        key={m.installmentNumber}
+                        className="px-2 py-1 rounded-lg bg-white border border-slate-200/80 text-center shadow-2xs"
+                      >
+                        <div className="text-[9px] font-bold text-slate-400 font-mono">#{m.installmentNumber}</div>
+                        <div className="text-[11px] font-semibold text-slate-800 truncate">{m.label}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
 
               <div>

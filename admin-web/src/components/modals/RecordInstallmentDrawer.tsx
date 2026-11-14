@@ -29,7 +29,7 @@ import {
 } from 'lucide-react';
 import { formatCurrency, formatDate, formatMonthYear } from '@/lib/formatters';
 import { PaymentMethod } from '@/types/database';
-import { recordInstallmentPayment } from '@/lib/supabase/rpc';
+import { recordInstallmentPayment, adminUpdateSchemeStartMonth } from '@/lib/supabase/rpc';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 
 export interface RecordInstallmentCustomerProp {
@@ -59,6 +59,7 @@ interface RecordInstallmentDrawerProps {
   customer?: RecordInstallmentCustomerProp;
   scheme?: RecordInstallmentSchemeProp;
   onSuccess?: (receiptNumber: string) => void;
+  onSchemeUpdated?: (schemeId: string) => void;
 }
 
 export interface DrawerInstallment {
@@ -145,6 +146,7 @@ export default function RecordInstallmentDrawer({
   customer: preselectedCustomer,
   scheme: preselectedScheme,
   onSuccess,
+  onSchemeUpdated,
 }: RecordInstallmentDrawerProps) {
   // Search State
   const [searchQuery, setSearchQuery] = useState('');
@@ -156,6 +158,12 @@ export default function RecordInstallmentDrawer({
   const [selectedCustomer, setSelectedCustomer] = useState<DrawerCustomer | null>(null);
   const [selectedScheme, setSelectedScheme] = useState<DrawerScheme | null>(null);
   const [selectedInstallmentNumber, setSelectedInstallmentNumber] = useState<number | null>(null);
+
+  // Starting Month Management
+  const [stagedStartMonth, setStagedStartMonth] = useState<string>('');
+  const [isSavingStartMonth, setIsSavingStartMonth] = useState(false);
+  const [startMonthSaveSuccess, setStartMonthSaveSuccess] = useState<string | null>(null);
+  const [startMonthSaveError, setStartMonthSaveError] = useState<string | null>(null);
 
   // Payment Form State
   const [selectedMethod, setSelectedMethod] = useState<PaymentMethod>('CASH');
@@ -188,6 +196,10 @@ export default function RecordInstallmentDrawer({
       setSelectedCustomer(null);
       setSelectedScheme(null);
       setSelectedInstallmentNumber(preselectedScheme ? preselectedScheme.currentInstallmentNumber : null);
+      setStagedStartMonth('');
+      setIsSavingStartMonth(false);
+      setStartMonthSaveSuccess(null);
+      setStartMonthSaveError(null);
       setSelectedMethod('CASH');
       setTransactionRef('');
       setNotes('');
@@ -388,102 +400,124 @@ export default function RecordInstallmentDrawer({
   const activeCustomerPhone = preselectedCustomer?.phone || selectedCustomer?.phone_number || '';
   const hasSelectedCustomer = Boolean(preselectedCustomer || selectedCustomer);
 
+  // Re-fetch scheme and installment data from Supabase
+  const reloadSchemeData = useCallback(async (schemeId: string) => {
+    try {
+      const supabase = getSupabaseBrowserClient();
+      const { data, error } = await supabase
+        .from('schemes')
+        .select(`
+          id,
+          customer_id,
+          scheme_code,
+          slot_number,
+          status,
+          monthly_installment_amount,
+          total_installments,
+          target_contribution,
+          bonus_amount,
+          maturity_amount,
+          start_month,
+          end_month,
+          created_at,
+          scheme_installments (
+            id,
+            scheme_id,
+            customer_id,
+            installment_number,
+            calendar_month,
+            due_date,
+            status,
+            installment_amount,
+            paid_amount,
+            paid_date
+          )
+        `)
+        .eq('id', schemeId)
+        .single();
+
+      if (error || !data) return null;
+
+      const rawInsts = (data.scheme_installments || []) as RawInstallmentQueryRow[];
+      const mappedInsts: DrawerInstallment[] = rawInsts.map((inst) => ({
+        id: inst.id,
+        scheme_id: inst.scheme_id,
+        customer_id: inst.customer_id,
+        installment_number: Number(inst.installment_number),
+        calendar_month: inst.calendar_month,
+        due_date: inst.due_date,
+        status: inst.status === 'PAID' ? 'PAID' : 'PENDING',
+        installment_amount: Number(inst.installment_amount) || 1000,
+        paid_amount: Number(inst.paid_amount) || 0,
+        paid_date: inst.paid_date || null,
+      }));
+      mappedInsts.sort((a, b) => a.installment_number - b.installment_number);
+
+      const mappedScheme: DrawerScheme = {
+        id: data.id,
+        customer_id: data.customer_id,
+        scheme_code: data.scheme_code,
+        slot_number: typeof data.slot_number === 'number' ? data.slot_number : (data.slot_number ? Number(data.slot_number) : null),
+        status: data.status,
+        monthly_installment_amount: Number(data.monthly_installment_amount) || 1000,
+        total_installments: Number(data.total_installments) || 12,
+        target_contribution: Number(data.target_contribution) || 12000,
+        bonus_amount: Number(data.bonus_amount) || 1000,
+        maturity_amount: Number(data.maturity_amount) || 13000,
+        start_month: data.start_month,
+        end_month: data.end_month,
+        created_at: data.created_at,
+        scheme_installments: mappedInsts,
+      };
+
+      setSelectedScheme(mappedScheme);
+      if (data.start_month) {
+        setStagedStartMonth(data.start_month.slice(0, 7));
+      }
+
+      // Authoritatively identify the earliest unpaid installment
+      const earliestUnpaid = mappedInsts.find((i) => i.status !== 'PAID');
+      const resolvedInstallmentNum = earliestUnpaid
+        ? earliestUnpaid.installment_number
+        : (preselectedScheme?.currentInstallmentNumber || 1);
+
+      setSelectedInstallmentNumber(resolvedInstallmentNum);
+
+      // Requirement 12: Never automatically backdate actual payment date. Retain real transaction date.
+      const todayStr = new Date().toISOString().split('T')[0];
+      setPaymentDate(todayStr);
+
+      const target = mappedInsts.find((i) => i.installment_number === resolvedInstallmentNum);
+      if (target && target.calendar_month < currentMonthStr) {
+        setHistoricalReason((prev) => prev || `Diwali scheme ${formatMonthYear(target.calendar_month)} historical payment`);
+      } else {
+        setHistoricalReason('');
+      }
+
+      // Sync customer schemes list if present
+      setSelectedCustomer((prevCust) => {
+        if (!prevCust) return prevCust;
+        return {
+          ...prevCust,
+          schemes: prevCust.schemes.map((s) => (s.id === schemeId ? mappedScheme : s)),
+        };
+      });
+
+      return mappedScheme;
+    } catch (err) {
+      console.error('Failed to reload scheme data:', err);
+      return null;
+    }
+  }, [currentMonthStr, preselectedScheme]);
+
   // Load preselected scheme with full installments if provided as a prop
   useEffect(() => {
     if (!isOpen || !preselectedScheme?.id) return;
-
-    let isMounted = true;
-    async function fetchSchemeDetails() {
-      try {
-        const supabase = getSupabaseBrowserClient();
-        const { data, error } = await supabase
-          .from('schemes')
-          .select(`
-            id,
-            customer_id,
-            scheme_code,
-            slot_number,
-            status,
-            monthly_installment_amount,
-            total_installments,
-            target_contribution,
-            bonus_amount,
-            maturity_amount,
-            start_month,
-            end_month,
-            created_at,
-            scheme_installments (
-              id,
-              scheme_id,
-              customer_id,
-              installment_number,
-              calendar_month,
-              due_date,
-              status,
-              installment_amount,
-              paid_amount,
-              paid_date
-            )
-          `)
-          .eq('id', preselectedScheme!.id)
-          .single();
-
-        if (error || !data || !isMounted) return;
-
-        const rawInsts = (data.scheme_installments || []) as RawInstallmentQueryRow[];
-        const mappedInsts: DrawerInstallment[] = rawInsts.map((inst) => ({
-          id: inst.id,
-          scheme_id: inst.scheme_id,
-          customer_id: inst.customer_id,
-          installment_number: Number(inst.installment_number),
-          calendar_month: inst.calendar_month,
-          due_date: inst.due_date,
-          status: inst.status === 'PAID' ? 'PAID' : 'PENDING',
-          installment_amount: Number(inst.installment_amount) || 1000,
-          paid_amount: Number(inst.paid_amount) || 0,
-          paid_date: inst.paid_date || null,
-        }));
-        mappedInsts.sort((a, b) => a.installment_number - b.installment_number);
-
-        const mappedScheme: DrawerScheme = {
-          id: data.id,
-          customer_id: data.customer_id,
-          scheme_code: data.scheme_code,
-          slot_number: typeof data.slot_number === 'number' ? data.slot_number : (data.slot_number ? Number(data.slot_number) : null),
-          status: data.status,
-          monthly_installment_amount: Number(data.monthly_installment_amount) || 1000,
-          total_installments: Number(data.total_installments) || 12,
-          target_contribution: Number(data.target_contribution) || 12000,
-          bonus_amount: Number(data.bonus_amount) || 1000,
-          maturity_amount: Number(data.maturity_amount) || 13000,
-          start_month: data.start_month,
-          end_month: data.end_month,
-          created_at: data.created_at,
-          scheme_installments: mappedInsts,
-        };
-
-        if (isMounted) {
-          setSelectedScheme(mappedScheme);
-          if (preselectedScheme?.currentInstallmentNumber) {
-            setSelectedInstallmentNumber(preselectedScheme.currentInstallmentNumber);
-            const target = mappedInsts.find((i) => i.installment_number === preselectedScheme.currentInstallmentNumber);
-            if (target && target.calendar_month < currentMonthStr) {
-              setPaymentDate(target.due_date);
-              setHistoricalReason((prev) => prev || `Diwali scheme ${formatMonthYear(target.calendar_month)} historical payment`);
-            }
-          }
-        }
-      } catch (err) {
-        console.error('Failed to load preselected scheme details:', err);
-      }
-    }
-
-    fetchSchemeDetails();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [isOpen, preselectedScheme, currentMonthStr]);
+    const timer = setTimeout(() => {
+      void reloadSchemeData(preselectedScheme.id);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isOpen, preselectedScheme?.id, reloadSchemeData]);
 
   // Active Scheme Resolution
   const activeSchemeId = preselectedScheme?.id || selectedScheme?.id || '';
@@ -498,7 +532,7 @@ export default function RecordInstallmentDrawer({
     );
   }, [selectedCustomer]);
 
-  // Installments for active scheme
+  // Installments for active scheme in database
   const activeSchemeInstallments: DrawerInstallment[] = useMemo(() => {
     if (selectedScheme) {
       return selectedScheme.scheme_installments;
@@ -508,64 +542,202 @@ export default function RecordInstallmentDrawer({
 
   // Financial Stats Calculation
   const paidMonths = useMemo(() => {
-    if (preselectedScheme) return preselectedScheme.paidMonths;
     if (selectedScheme) {
       return activeSchemeInstallments.filter((i) => i.status === 'PAID').length;
     }
+    if (preselectedScheme) return preselectedScheme.paidMonths;
     return 0;
   }, [preselectedScheme, selectedScheme, activeSchemeInstallments]);
 
   const totalMonths = useMemo(() => {
-    if (preselectedScheme) return preselectedScheme.totalMonths;
     if (selectedScheme) return selectedScheme.total_installments;
+    if (preselectedScheme) return preselectedScheme.totalMonths;
     return 12;
   }, [preselectedScheme, selectedScheme]);
 
   const paidAmount = useMemo(() => {
-    if (preselectedScheme) return preselectedScheme.paidAmount;
     if (selectedScheme) {
       return activeSchemeInstallments
         .filter((i) => i.status === 'PAID')
         .reduce((sum, i) => sum + (Number(i.paid_amount) || Number(i.installment_amount) || 1000), 0);
     }
+    if (preselectedScheme) return preselectedScheme.paidAmount;
     return 0;
   }, [preselectedScheme, selectedScheme, activeSchemeInstallments]);
 
   const remainingAmount = useMemo(() => {
-    if (preselectedScheme) return preselectedScheme.remainingAmount;
     if (selectedScheme) {
       return Math.max(0, (totalMonths * 1000) - paidAmount);
     }
+    if (preselectedScheme) return preselectedScheme.remainingAmount;
     return 12000;
   }, [preselectedScheme, selectedScheme, totalMonths, paidAmount]);
 
   const bonusAmount = useMemo(() => {
-    if (preselectedScheme) return preselectedScheme.bonusAmount;
     if (selectedScheme) return selectedScheme.bonus_amount;
+    if (preselectedScheme) return preselectedScheme.bonusAmount;
     return 1000;
   }, [preselectedScheme, selectedScheme]);
 
   const eligibleValue = useMemo(() => {
-    if (preselectedScheme) return preselectedScheme.eligibleValue;
     if (selectedScheme) return selectedScheme.maturity_amount;
+    if (preselectedScheme) return preselectedScheme.eligibleValue;
     return 13000;
   }, [preselectedScheme, selectedScheme]);
 
+  // Saved Starting Month (YYYY-MM)
+  const savedStartMonth = useMemo(() => {
+    if (!selectedScheme?.start_month) return '';
+    return selectedScheme.start_month.slice(0, 7);
+  }, [selectedScheme]);
+
+  // Authorized Admin can edit start month ONLY when scheme has 0 payments & no other financial activity
+  const canEditStartMonth = useMemo(() => {
+    if (!selectedScheme) return false;
+    if (paidMonths > 0 || paidAmount > 0) return false;
+    return true;
+  }, [selectedScheme, paidMonths, paidAmount]);
+
+  // Is the start month currently staged with unsaved changes in the drawer?
+  const isStartMonthStaged = useMemo(() => {
+    if (!savedStartMonth || !stagedStartMonth) return false;
+    return stagedStartMonth !== savedStartMonth;
+  }, [savedStartMonth, stagedStartMonth]);
+
+  // Dynamic 12-month preview installment schedule when start month is modified
+  const previewInstallments = useMemo(() => {
+    if (!isStartMonthStaged || !stagedStartMonth || !stagedStartMonth.includes('-')) {
+      return [];
+    }
+    const [year, month] = stagedStartMonth.split('-').map(Number);
+    const list: DrawerInstallment[] = [];
+    for (let i = 0; i < 12; i++) {
+      const calDate = new Date(year, month - 1 + i, 1);
+      const yStr = calDate.getFullYear();
+      const mStr = String(calDate.getMonth() + 1).padStart(2, '0');
+      const calMonthStr = `${yStr}-${mStr}-01`;
+
+      const lastDay = new Date(year, month + i, 0).getDate();
+      const dueDateStr = `${yStr}-${mStr}-${String(lastDay).padStart(2, '0')}`;
+
+      list.push({
+        id: `preview-${i + 1}`,
+        scheme_id: selectedScheme?.id || '',
+        customer_id: selectedScheme?.customer_id || '',
+        installment_number: i + 1,
+        calendar_month: calMonthStr,
+        due_date: dueDateStr,
+        status: 'PENDING',
+        installment_amount: 1000,
+        paid_amount: 0,
+        paid_date: null,
+      });
+    }
+    return list;
+  }, [isStartMonthStaged, stagedStartMonth, selectedScheme?.id, selectedScheme?.customer_id]);
+
+  // Authoritative displayed installments (preview if unsaved start month changes, otherwise live database rows)
+  const displayedInstallments = useMemo(() => {
+    if (isStartMonthStaged && previewInstallments.length > 0) {
+      return previewInstallments;
+    }
+    return activeSchemeInstallments;
+  }, [isStartMonthStaged, previewInstallments, activeSchemeInstallments]);
+
+  // Calculated 12th Month (Maturity end month)
+  const calculatedEndMonth = useMemo(() => {
+    const activeStart = stagedStartMonth || savedStartMonth;
+    if (!activeStart || !activeStart.includes('-')) return '';
+    const [year, month] = activeStart.split('-').map(Number);
+    const endDate = new Date(year, month - 1 + 11, 1);
+    const yStr = endDate.getFullYear();
+    const mStr = String(endDate.getMonth() + 1).padStart(2, '0');
+    return `${yStr}-${mStr}-01`;
+  }, [stagedStartMonth, savedStartMonth]);
+
+  // Max enrollment window (current month + 3 months)
+  const maxPermissibleMonth = useMemo(() => {
+    const d = new Date();
+    d.setMonth(d.getMonth() + 3);
+    const yr = d.getFullYear();
+    const mo = String(d.getMonth() + 1).padStart(2, '0');
+    return `${yr}-${mo}`;
+  }, []);
+
+  // Save Starting Month to database via authorized RPC
+  const handleSaveStartMonth = async () => {
+    if (!selectedScheme || !stagedStartMonth || isSavingStartMonth) return;
+    if (!canEditStartMonth) {
+      setStartMonthSaveError('Starting month cannot be modified once payments have commenced.');
+      return;
+    }
+
+    const [year, month] = stagedStartMonth.split('-').map(Number);
+    const startDate = new Date(year, month - 1, 1);
+    const endDate = new Date(year, month - 1 + 11, 1);
+    const startStr = startDate.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+    const endStr = endDate.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+
+    if (
+      !window.confirm(
+        `Save scheme ${activeSchemeCode} schedule as ${startStr} – ${endStr}?\n\nThis will update the database and realign all 12 installments with Installment #1 starting in ${startStr}.`
+      )
+    ) {
+      return;
+    }
+
+    setIsSavingStartMonth(true);
+    setStartMonthSaveError(null);
+    setStartMonthSaveSuccess(null);
+
+    try {
+      const formattedDate = `${stagedStartMonth}-01`;
+      const res = await adminUpdateSchemeStartMonth({
+        p_scheme_id: selectedScheme.id,
+        p_new_start_month: formattedDate,
+      });
+
+      if (res.error) {
+        setStartMonthSaveError(res.error);
+      } else {
+        setStartMonthSaveSuccess(`Starting month updated to ${startStr} in database. 12 installments realigned.`);
+        // Requirement 9: Refresh the scheme and installment data from Supabase before allowing a payment to be recorded
+        const refreshed = await reloadSchemeData(selectedScheme.id);
+        if (refreshed) {
+          setSelectedInstallmentNumber(1);
+          handleSelectInstallment(1);
+        }
+        if (onSchemeUpdated) {
+          onSchemeUpdated(selectedScheme.id);
+        }
+      }
+    } catch (err: unknown) {
+      setStartMonthSaveError(err instanceof Error ? err.message : 'Failed to update starting month.');
+    } finally {
+      setIsSavingStartMonth(false);
+    }
+  };
+
+  // Authoritative earliest unpaid installment across displayed installments
+  const earliestUnpaidInstallment = useMemo(() => {
+    return displayedInstallments.find((i) => i.status !== 'PAID') || null;
+  }, [displayedInstallments]);
+
   // Eligibility Evaluation of Installments
   const pendingInstallments = useMemo(() => {
-    return activeSchemeInstallments.filter((i) => i.status === 'PENDING');
-  }, [activeSchemeInstallments]);
+    return displayedInstallments.filter((i) => i.status === 'PENDING');
+  }, [displayedInstallments]);
 
   const eligiblePendingInstallments = useMemo(() => {
-    return activeSchemeInstallments.filter(
+    return displayedInstallments.filter(
       (i) => i.status === 'PENDING' && i.calendar_month <= currentMonthStr
     );
-  }, [activeSchemeInstallments, currentMonthStr]);
+  }, [displayedInstallments, currentMonthStr]);
 
   const isAllInstallmentsPaid = Boolean(
     selectedScheme &&
     activeSchemeInstallments.length > 0 &&
-    pendingInstallments.length === 0
+    activeSchemeInstallments.every((i) => i.status === 'PAID')
   );
 
   const isNextInstallmentFutureMonth = Boolean(
@@ -576,13 +748,24 @@ export default function RecordInstallmentDrawer({
 
   // In preselected scheme mode, fallback to caller's flag
   const isCurrentMonthPaid = Boolean(
-    preselectedScheme?.isCurrentMonthPaid ||
     isAllInstallmentsPaid ||
+    (selectedScheme
+      ? !activeSchemeInstallments.some(
+          (i) => i.calendar_month === currentMonthStr && i.status === 'PENDING'
+        )
+      : preselectedScheme?.isCurrentMonthPaid) ||
     isNextInstallmentFutureMonth
   );
 
   // Resolved Installment Number to Pay
   const activeInstallmentNumber = useMemo(() => {
+    if (earliestUnpaidInstallment) {
+      // Sequential payment rule: earlier installments must be settled first
+      if (selectedInstallmentNumber !== null && selectedInstallmentNumber <= earliestUnpaidInstallment.installment_number) {
+        return selectedInstallmentNumber;
+      }
+      return earliestUnpaidInstallment.installment_number;
+    }
     if (selectedInstallmentNumber !== null) {
       return selectedInstallmentNumber;
     }
@@ -596,12 +779,12 @@ export default function RecordInstallmentDrawer({
       return pendingInstallments[0].installment_number;
     }
     return paidMonths + 1;
-  }, [selectedInstallmentNumber, preselectedScheme, eligiblePendingInstallments, pendingInstallments, paidMonths]);
+  }, [earliestUnpaidInstallment, selectedInstallmentNumber, preselectedScheme, eligiblePendingInstallments, pendingInstallments, paidMonths]);
 
   // Installment details for the selected installment
   const currentInstallmentObj = useMemo(() => {
-    return activeSchemeInstallments.find((i) => i.installment_number === activeInstallmentNumber);
-  }, [activeSchemeInstallments, activeInstallmentNumber]);
+    return displayedInstallments.find((i) => i.installment_number === activeInstallmentNumber);
+  }, [displayedInstallments, activeInstallmentNumber]);
 
   const isSelectedHistorical = useMemo(() => {
     if (!currentInstallmentObj) return false;
@@ -610,30 +793,51 @@ export default function RecordInstallmentDrawer({
 
   const isSelectedInstallmentPayable = useMemo(() => {
     if (currentInstallmentObj) {
-      return currentInstallmentObj.status === 'PENDING' && currentInstallmentObj.calendar_month <= currentMonthStr;
+      const isPriorUnpaid = Boolean(
+        earliestUnpaidInstallment &&
+        currentInstallmentObj.installment_number > earliestUnpaidInstallment.installment_number
+      );
+      return (
+        currentInstallmentObj.status === 'PENDING' &&
+        currentInstallmentObj.calendar_month <= currentMonthStr &&
+        !isPriorUnpaid
+      );
     }
     return !isCurrentMonthPaid;
-  }, [currentInstallmentObj, isCurrentMonthPaid, currentMonthStr]);
+  }, [currentInstallmentObj, isCurrentMonthPaid, currentMonthStr, earliestUnpaidInstallment]);
 
   // Handler: Select installment and update corresponding date defaults
   const handleSelectInstallment = useCallback(
     (installmentNum: number | null) => {
+      if (
+        installmentNum !== null &&
+        earliestUnpaidInstallment &&
+        installmentNum > earliestUnpaidInstallment.installment_number
+      ) {
+        setErrorMessage(
+          `Installment #${installmentNum} is locked. Prior Installment #${earliestUnpaidInstallment.installment_number} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}) must be paid first.`
+        );
+        return;
+      }
+
       setSelectedInstallmentNumber(installmentNum);
       setErrorMessage(null);
       if (installmentNum === null) return;
 
-      const inst = activeSchemeInstallments.find((i) => i.installment_number === installmentNum);
+      const inst = displayedInstallments.find((i) => i.installment_number === installmentNum);
       if (inst) {
+        // Requirement 12: Never automatically backdate actual payment date. Retain real transaction date.
+        const todayStr = new Date().toISOString().split('T')[0];
+        setPaymentDate(todayStr);
+
         if (inst.calendar_month < currentMonthStr) {
-          setPaymentDate(inst.due_date);
           setHistoricalReason((prev) => prev || `Diwali scheme ${formatMonthYear(inst.calendar_month)} historical payment`);
         } else {
-          const todayStr = new Date().toISOString().split('T')[0];
-          setPaymentDate(todayStr);
+          setHistoricalReason('');
         }
       }
     },
-    [activeSchemeInstallments, currentMonthStr]
+    [displayedInstallments, currentMonthStr, earliestUnpaidInstallment]
   );
 
   const currentMonthDisplayName = useMemo(() => {
@@ -671,6 +875,11 @@ export default function RecordInstallmentDrawer({
   // Handler: Admin selects a specific scheme
   const handleSelectScheme = (scheme: DrawerScheme) => {
     setSelectedScheme(scheme);
+    if (scheme.start_month) {
+      setStagedStartMonth(scheme.start_month.slice(0, 7));
+    }
+    setStartMonthSaveError(null);
+    setStartMonthSaveSuccess(null);
     setErrorMessage(null);
 
     // Find earliest eligible pending installment
@@ -690,6 +899,9 @@ export default function RecordInstallmentDrawer({
     setSelectedCustomer(null);
     setSelectedScheme(null);
     setSelectedInstallmentNumber(null);
+    setStagedStartMonth('');
+    setStartMonthSaveError(null);
+    setStartMonthSaveSuccess(null);
     setErrorMessage(null);
     setSuccessMessage(null);
   };
@@ -698,6 +910,9 @@ export default function RecordInstallmentDrawer({
   const handleResetScheme = () => {
     setSelectedScheme(null);
     setSelectedInstallmentNumber(null);
+    setStagedStartMonth('');
+    setStartMonthSaveError(null);
+    setStartMonthSaveSuccess(null);
     setErrorMessage(null);
     setSuccessMessage(null);
   };
@@ -706,6 +921,14 @@ export default function RecordInstallmentDrawer({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting) return;
+
+    // 0. Starting Month Change Guard: Must explicitly save before recording payment
+    if (isStartMonthStaged) {
+      setErrorMessage(
+        'You have unsaved changes to the Starting Month. Please click "Save Starting Month" above to commit the schedule to the database before recording payments.'
+      );
+      return;
+    }
 
     // 1. Validate Customer
     const customerId = preselectedCustomer?.id || selectedCustomer?.id;
@@ -751,6 +974,13 @@ export default function RecordInstallmentDrawer({
 
       if (targetInst.status === 'PAID') {
         setErrorMessage(`Installment #${activeInstallmentNumber} has already been paid.`);
+        return;
+      }
+
+      if (earliestUnpaidInstallment && targetInst.installment_number > earliestUnpaidInstallment.installment_number) {
+        setErrorMessage(
+          `Installment #${targetInst.installment_number} cannot be paid before earlier Installment #${earliestUnpaidInstallment.installment_number} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}) is settled.`
+        );
         return;
       }
 
@@ -1268,8 +1498,162 @@ export default function RecordInstallmentDrawer({
                 ) : (
                   /* State: Eligible pending installment(s) available */
                   <div className="space-y-3 pt-1">
+                    {/* Advisory Banner for Sequential Catch-up vs Option B */}
+                    {earliestUnpaidInstallment &&
+                      activeSchemeInstallments.some(
+                        (i) => i.calendar_month === currentMonthStr && i.installment_number > earliestUnpaidInstallment.installment_number
+                      ) && (
+                        <div className="p-3 bg-amber-50/90 border border-amber-200 rounded-xl flex items-start gap-2.5 text-amber-900 text-xs">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <div className="space-y-1">
+                            <div className="font-semibold text-amber-900">
+                              Sequential Installment Rule: Month #{earliestUnpaidInstallment.installment_number} ({formatMonthYear(earliestUnpaidInstallment.calendar_month)}) Must Be Recorded First
+                            </div>
+                            <div className="text-[11px] text-amber-800 leading-relaxed">
+                              This customer is enrolled with a <strong>{formatMonthYear(selectedScheme?.start_month || earliestUnpaidInstallment.calendar_month)} start date</strong>.
+                              Installment #{earliestUnpaidInstallment.installment_number} ({formatMonthYear(earliestUnpaidInstallment.calendar_month)}) must be recorded first.
+                              Once earlier installments are settled, subsequent installments up to the current month can be recorded on the same date with separate receipts.
+                              {paidMonths === 0 && (
+                                <span className="block pt-1 font-medium text-amber-900">
+                                  Tip: You can now adjust and save the Starting Month directly in this drawer above before recording their first payment!
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                    {/* STARTING MONTH SECTION (Immediately above "Select Installment to Record") */}
+                    <div className="space-y-2 pb-3 border-b border-slate-100">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                          <Calendar className="w-3.5 h-3.5 text-blue-600" />
+                          Starting Month
+                        </label>
+                        {canEditStartMonth ? (
+                          <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                            Configurable (0 Payments)
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full border border-slate-200 flex items-center gap-1">
+                            <Lock className="w-2.5 h-2.5" />
+                            Locked ({paidMonths} Paid)
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Month Picker / Display */}
+                      <div className="space-y-2">
+                        {canEditStartMonth ? (
+                          <div className="space-y-2">
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="month"
+                                value={stagedStartMonth}
+                                onChange={(e) => {
+                                  setStagedStartMonth(e.target.value);
+                                  setStartMonthSaveError(null);
+                                  setStartMonthSaveSuccess(null);
+                                }}
+                                min="2026-10"
+                                max={maxPermissibleMonth}
+                                className="w-full px-3.5 py-2 text-xs font-bold text-slate-900 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 transition"
+                              />
+                              {isStartMonthStaged && (
+                                <button
+                                  type="button"
+                                  onClick={handleSaveStartMonth}
+                                  disabled={isSavingStartMonth}
+                                  className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shrink-0 shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                >
+                                  {isSavingStartMonth ? (
+                                    <>
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      <span>Saving...</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                      <span>Save Starting Month</span>
+                                    </>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Quick select buttons */}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {[
+                                { value: '2026-10', label: 'Oct 2026' },
+                                { value: '2026-11', label: 'Nov 2026' },
+                                { value: '2026-12', label: 'Dec 2026' },
+                                { value: '2027-01', label: 'Jan 2027' },
+                              ].map((opt) => {
+                                const isSelected = stagedStartMonth === opt.value;
+                                return (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    onClick={() => {
+                                      setStagedStartMonth(opt.value);
+                                      setStartMonthSaveError(null);
+                                      setStartMonthSaveSuccess(null);
+                                    }}
+                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold transition border cursor-pointer ${
+                                      isSelected
+                                        ? 'bg-blue-600 text-white border-blue-600 font-bold shadow-2xs'
+                                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    {isSelected ? `✓ ${opt.label}` : opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="px-3.5 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 flex items-center justify-between">
+                            <span>{formatMonthYear(selectedScheme?.start_month || stagedStartMonth)}</span>
+                            <span className="text-[10px] text-slate-400 font-normal">Locked (payments have commenced)</span>
+                          </div>
+                        )}
+
+                        {/* Below it: Installment #1 — Selected Starting Month */}
+                        <div className="text-xs text-slate-700 bg-slate-50/80 p-2.5 rounded-xl border border-slate-200/80 space-y-1">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                            <span className="font-bold text-blue-900">
+                              Installment #1 — {formatMonthYear(stagedStartMonth || selectedScheme?.start_month || '')}
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-500">
+                              Schedule: {formatMonthYear(stagedStartMonth || selectedScheme?.start_month || '')} – {formatMonthYear(calculatedEndMonth)} (12 Months)
+                            </span>
+                          </div>
+                          {isStartMonthStaged ? (
+                            <div className="text-[10px] font-medium text-amber-800 flex items-center gap-1 pt-0.5">
+                              <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                              <span>Previewing schedule. Click &ldquo;Save Starting Month&rdquo; to commit changes to the database.</span>
+                            </div>
+                          ) : null}
+                        </div>
+
+                        {/* Feedback for Starting Month Save */}
+                        {startMonthSaveSuccess && (
+                          <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>{startMonthSaveSuccess}</span>
+                          </div>
+                        )}
+                        {startMonthSaveError && (
+                          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold flex items-center gap-1.5">
+                            <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                            <span>{startMonthSaveError}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
                     {/* Installment Selector Dropdown (When multiple pending installments exist) */}
-                    {activeSchemeInstallments.length > 0 && (
+                    {displayedInstallments.length > 0 && (
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                           Select Installment to Record
@@ -1279,18 +1663,27 @@ export default function RecordInstallmentDrawer({
                           onChange={(e) => handleSelectInstallment(Number(e.target.value))}
                           className="w-full px-3.5 py-2 text-xs font-bold text-slate-900 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                         >
-                          {activeSchemeInstallments.map((inst) => {
+                          {displayedInstallments.map((inst) => {
                             const isPaid = inst.status === 'PAID';
+                            const isPriorUnpaid = Boolean(
+                              earliestUnpaidInstallment && inst.installment_number > earliestUnpaidInstallment.installment_number
+                            );
                             const isFuture = !isPaid && inst.calendar_month > currentMonthStr;
+                            const isPayable = !isPaid && !isPriorUnpaid && !isFuture;
+
+                            let statusSuffix = '(Due Now)';
+                            if (isPaid) statusSuffix = '(✓ Paid)';
+                            else if (isFuture) statusSuffix = '(Locked - Future Month)';
+                            else if (isPriorUnpaid) statusSuffix = `(Locked - Pay Month #${earliestUnpaidInstallment?.installment_number} First)`;
 
                             return (
                               <option
                                 key={inst.id}
                                 value={inst.installment_number}
-                                disabled={isPaid || isFuture}
+                                disabled={!isPayable}
                               >
                                 Installment #{inst.installment_number} - {formatMonthYear(inst.calendar_month)}{' '}
-                                {isPaid ? '(✓ Paid)' : isFuture ? '(Locked - Future Month)' : '(Due Now)'}
+                                {statusSuffix}
                               </option>
                             );
                           })}
@@ -1299,39 +1692,50 @@ export default function RecordInstallmentDrawer({
                     )}
 
                     {/* 12-Month Slot Visualization Grid */}
-                    {activeSchemeInstallments.length > 0 && (
+                    {displayedInstallments.length > 0 && (
                       <div className="pt-2">
                         <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
                           Scheme Installments Ledger (12 Months)
                         </div>
                         <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
-                          {activeSchemeInstallments.map((inst) => {
+                          {displayedInstallments.map((inst) => {
                             const isPaid = inst.status === 'PAID';
                             const isSelected = inst.installment_number === activeInstallmentNumber;
+                            const isPriorUnpaid = Boolean(
+                              earliestUnpaidInstallment && inst.installment_number > earliestUnpaidInstallment.installment_number
+                            );
                             const isFuture = !isPaid && inst.calendar_month > currentMonthStr;
-                            const isEligible = !isPaid && inst.calendar_month <= currentMonthStr;
+                            const isPayable = !isPaid && !isPriorUnpaid && !isFuture;
 
                             return (
                               <button
                                 key={inst.id}
                                 type="button"
-                                disabled={isPaid || isFuture}
+                                disabled={!isPayable}
                                 onClick={() => handleSelectInstallment(inst.installment_number)}
                                 className={`p-1.5 rounded-lg border text-center transition flex flex-col items-center justify-center gap-0.5 ${
                                   isSelected
                                     ? 'border-blue-600 bg-blue-50 text-blue-900 ring-2 ring-blue-600/20 font-bold'
                                     : isPaid
                                     ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                                    : isEligible
+                                    : isPayable
                                     ? 'border-amber-300 bg-amber-50/70 text-amber-900 hover:border-amber-500 cursor-pointer'
                                     : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed opacity-60'
                                 }`}
-                                title={`Installment #${inst.installment_number} - ${formatMonthYear(inst.calendar_month)} (${inst.status})`}
+                                title={`Installment #${inst.installment_number} - ${formatMonthYear(inst.calendar_month)} (${
+                                  isPaid
+                                    ? 'Paid'
+                                    : isPriorUnpaid
+                                    ? `Locked - Pay Month #${earliestUnpaidInstallment?.installment_number} First`
+                                    : isFuture
+                                    ? 'Future Month'
+                                    : 'Due'
+                                })`}
                               >
                                 <span className="text-[10px] font-mono">#{inst.installment_number}</span>
                                 {isPaid ? (
                                   <Check className="w-3 h-3 text-emerald-600" />
-                                ) : isFuture ? (
+                                ) : isFuture || isPriorUnpaid ? (
                                   <Lock className="w-2.5 h-2.5 text-slate-400" />
                                 ) : (
                                   <span className="text-[9px] font-bold text-amber-800">DUE</span>
@@ -1510,13 +1914,24 @@ export default function RecordInstallmentDrawer({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={isSubmitting || !isSelectedInstallmentPayable || !activeSchemeId || !activeInstallmentNumber}
+              disabled={
+                isSubmitting ||
+                isStartMonthStaged ||
+                !isSelectedInstallmentPayable ||
+                !activeSchemeId ||
+                !activeInstallmentNumber
+              }
               className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-xs font-bold shadow-xs transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isSubmitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin text-white" />
                   <span>Recording...</span>
+                </>
+              ) : isStartMonthStaged ? (
+                <>
+                  <AlertCircle className="w-4 h-4" />
+                  <span>Save Starting Month First</span>
                 </>
               ) : (
                 <>
