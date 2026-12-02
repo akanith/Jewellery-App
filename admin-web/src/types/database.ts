@@ -137,6 +137,8 @@ export interface Payment {
   payment_date: string;
   payment_method: PaymentMethod;
   transaction_reference: string | null;
+  collection_reference?: string | null;
+  idempotency_key?: string | null;
   payment_status: PaymentStatus;
   recorded_by: string;
   notes: string | null;
@@ -290,6 +292,50 @@ export interface RecordInstallmentPaymentResult {
   paid_count: number;
   bonus_credited: boolean;
   status: SchemeStatus;
+  installment_number?: number;
+  calendar_month?: string;
+  amount?: number;
+  actual_payment_date?: string;
+}
+
+export interface RecordInstallmentPaymentsBulkParams {
+  p_scheme_id: string;
+  p_installment_numbers: number[];
+  p_payment_method: PaymentMethod;
+  p_transaction_reference?: string | null;
+  p_notes?: string | null;
+  p_actual_payment_date?: string | null;
+  p_idempotency_key?: string | null;
+}
+
+export interface BulkPaymentReceiptEntry {
+  payment_id: string;
+  receipt_number: string;
+  installment_number: number;
+  calendar_month: string;
+  amount: number;
+  collection_reference: string;
+  actual_payment_date: string;
+}
+
+export interface RecordInstallmentPaymentsBulkResult {
+  success: boolean;
+  collection_reference: string;
+  scheme_id: string;
+  installment_count: number;
+  installment_numbers: number[];
+  calendar_months: string[];
+  total_amount: number;
+  receipt_number: string;
+  receipt_numbers: string[];
+  payments: BulkPaymentReceiptEntry[];
+  paid_count: number;
+  bonus_credited: boolean;
+  actual_payment_date: string;
+  payment_date: string;
+  recorded_at: string;
+  status: SchemeStatus;
+  message: string;
 }
 
 export interface RedemptionItemPayload {

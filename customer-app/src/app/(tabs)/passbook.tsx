@@ -658,6 +658,9 @@ export default function CustomerPassbookScreen() {
                       <Text style={styles.gridCardAmount} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
                         {formatCurrency(inst.installmentAmount || data.monthlyInstallment || 1000)}
                       </Text>
+                      <Text style={styles.gridCardDate} numberOfLines={1}>
+                        {inst.calendarMonth}
+                      </Text>
                       <View style={styles.gridCardBottomRow}>
                         <Text style={styles.gridCardDate} numberOfLines={1}>
                           {inst.paidDateFormatted || inst.calendarMonth}

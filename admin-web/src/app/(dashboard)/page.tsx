@@ -18,7 +18,7 @@ import {
   AlertCircle,
   Clock
 } from 'lucide-react';
-import { formatCurrency, formatTime, formatDate } from '@/lib/formatters';
+import { formatCurrency, formatTime, formatDate, getKolkataTodayDateStr, getKolkataCurrentMonthStr } from '@/lib/formatters';
 import { useAuth } from '@/lib/auth-context';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 
@@ -33,6 +33,8 @@ interface PendingInstallmentItem {
   installment_number: number;
   total_installments: number;
   amount: number;
+  total_due_amount: number;
+  overdue_count: number;
   due_date: string;
 }
 
@@ -90,14 +92,10 @@ export default function DashboardPage() {
 
     try {
       const supabase = getSupabaseBrowserClient();
-      const todayStart = new Date();
-      todayStart.setHours(0, 0, 0, 0);
+      const todayIstStr = getKolkataTodayDateStr();
+      const yearMonthStart = getKolkataCurrentMonthStr();
 
-      // Current calendar month date string: YYYY-MM-01
-      const currentDate = new Date();
-      const yearMonthStart = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}-01`;
-
-      // 1. Fetch Today's Payments & Total Active Schemes & Current Month Pending Installments
+      // 1. Fetch Today's Payments & Total Active Schemes & Pending Installments up to Current Month
       const [
         paymentsRes,
         schemesRes,
@@ -108,8 +106,8 @@ export default function DashboardPage() {
       ] = await Promise.all([
         supabase
           .from('payments')
-          .select('amount, payment_date')
-          .gte('payment_date', todayStart.toISOString()),
+          .select('amount, payment_date, actual_payment_date, payment_status')
+          .eq('payment_status', 'SUCCESS'),
         supabase
           .from('schemes')
           .select('id, status'),
@@ -140,9 +138,9 @@ export default function DashboardPage() {
               phone_number
             )
           `)
-          .eq('calendar_month', yearMonthStart)
+          .lte('calendar_month', yearMonthStart)
           .eq('status', 'PENDING')
-          .order('due_date', { ascending: true }),
+          .order('installment_number', { ascending: true }),
         supabase
           .from('payments')
           .select(`
@@ -167,11 +165,25 @@ export default function DashboardPage() {
       if (paymentsRes.error) throw paymentsRes.error;
       if (schemesRes.error) throw schemesRes.error;
 
-      // Calculate Stats
-      const todayTotal = (paymentsRes.data || []).reduce(
-        (sum, p) => sum + (Number(p.amount) || 0),
-        0
-      );
+      // Calculate Stats (Today IST collection without double counting)
+      const todayTotal = (paymentsRes.data || [])
+        .filter((p) => {
+          const eff = (p as { actual_payment_date?: string | null; payment_date: string }).actual_payment_date || p.payment_date;
+          if (!eff) return false;
+          if (/^\d{4}-\d{2}-\d{2}$/.test(eff)) return eff === todayIstStr;
+          try {
+            const kolkataYmd = new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Asia/Kolkata',
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+            }).format(new Date(eff));
+            return kolkataYmd === todayIstStr;
+          } catch {
+            return eff.startsWith(todayIstStr);
+          }
+        })
+        .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
       const allSchemes = schemesRes.data || [];
       const activeSchemesCount = allSchemes.filter((s) => s.status === 'ACTIVE').length;
@@ -179,8 +191,7 @@ export default function DashboardPage() {
         (s) => s.status === 'MATURED' || s.status === 'COMPLETED'
       ).length;
 
-      // Map Pending Installments (Strictly Current Calendar Month & Active Schemes)
-      const mappedPending: PendingInstallmentItem[] = [];
+      // Map Pending Installments grouped by scheme (includes overdue + current due)
       const rawPending = (pendingInstallmentsRes.data || []) as unknown as Array<{
         id: string;
         scheme_id: string;
@@ -188,27 +199,40 @@ export default function DashboardPage() {
         installment_number: number;
         installment_amount: number;
         due_date: string;
+        calendar_month: string;
         schemes?: { scheme_code: string; status: string; total_installments: number };
         customers?: { customer_code: string; full_name: string; phone_number: string };
       }>;
 
+      const groupedPending = new Map<string, typeof rawPending>();
       for (const item of rawPending) {
         if (item.schemes?.status === 'ACTIVE') {
-          mappedPending.push({
-            id: item.id,
-            scheme_id: item.scheme_id,
-            customer_id: item.customer_id,
-            customer_name: item.customers?.full_name || 'Customer',
-            customer_code: item.customers?.customer_code || '—',
-            phone: item.customers?.phone_number || '—',
-            scheme_code: item.schemes?.scheme_code || '—',
-            installment_number: item.installment_number,
-            total_installments: item.schemes?.total_installments || 12,
-            amount: Number(item.installment_amount) || 1000,
-            due_date: item.due_date,
-          });
+          const list = groupedPending.get(item.scheme_id) || [];
+          list.push(item);
+          groupedPending.set(item.scheme_id, list);
         }
       }
+
+      const mappedPending: PendingInstallmentItem[] = Array.from(groupedPending.values()).map((items) => {
+        const earliest = items[0];
+        const overdueCount = items.filter((i) => i.calendar_month < yearMonthStart).length;
+        const totalDueAmt = items.reduce((sum, i) => sum + (Number(i.installment_amount) || 1000), 0);
+        return {
+          id: earliest.id,
+          scheme_id: earliest.scheme_id,
+          customer_id: earliest.customer_id,
+          customer_name: earliest.customers?.full_name || 'Customer',
+          customer_code: earliest.customers?.customer_code || '—',
+          phone: earliest.customers?.phone_number || '—',
+          scheme_code: earliest.schemes?.scheme_code || '—',
+          installment_number: earliest.installment_number,
+          total_installments: earliest.schemes?.total_installments || 12,
+          amount: Number(earliest.installment_amount) || 1000,
+          total_due_amount: totalDueAmt,
+          overdue_count: overdueCount,
+          due_date: earliest.due_date,
+        };
+      });
 
       // Map Recent Payments
       const rawRecent = (recentPaymentsRes.data || []) as unknown as Array<{
@@ -502,14 +526,20 @@ export default function DashboardPage() {
 
                   <div className="flex items-center justify-between sm:justify-end gap-4">
                     <div className="text-right">
-                      <div className="text-sm font-bold text-slate-900">{formatCurrency(item.amount)}</div>
+                      <div className="text-sm font-bold text-slate-900">{formatCurrency(item.total_due_amount)}</div>
                       <div className="flex items-center gap-1.5 justify-end mt-0.5">
                         <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
                           Due {formatDate(item.due_date)}
                         </span>
-                        <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
-                          PENDING
-                        </span>
+                        {item.overdue_count > 0 ? (
+                          <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                            {item.overdue_count} OVERDUE
+                          </span>
+                        ) : (
+                          <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200">
+                            PENDING
+                          </span>
+                        )}
                       </div>
                     </div>
 

@@ -16,7 +16,7 @@ import {
   TrendingUp,
   CreditCard
 } from 'lucide-react';
-import { formatCurrency, formatDate } from '@/lib/formatters';
+import { formatCurrency, formatDate, getKolkataTodayDateStr } from '@/lib/formatters';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 
 interface MetricRibbonItem {
@@ -84,9 +84,24 @@ export default function ReportsPage() {
     try {
       const supabase = getSupabaseBrowserClient();
       const now = new Date();
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-      const startOfYear = new Date(now.getFullYear(), 0, 1).toISOString();
+      const todayIstStr = getKolkataTodayDateStr();
+      const currentMonthPrefix = todayIstStr.slice(0, 7);
+      const currentYearPrefix = todayIstStr.slice(0, 4);
+
+      const toKolkataYmd = (raw: string | null | undefined): string => {
+        if (!raw) return '';
+        if (/^\d{4}-\d{2}-\d{2}$/.test(raw.trim())) return raw.trim();
+        try {
+          return new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+          }).format(new Date(raw));
+        } catch {
+          return raw.slice(0, 10);
+        }
+      };
 
       const [paymentsRes, schemesRes, customersCountRes, pendingInstRes, recentPayRes] =
         await Promise.all([
@@ -143,17 +158,16 @@ export default function ReportsPage() {
       const payments: RawPayment[] = (paymentsRes.data || []) as RawPayment[];
       const schemes = schemesRes.data || [];
 
-      // Ribbon Calculations
-      // For Today: check if payment_date or actual_payment_date matches today
+      // Ribbon Calculations (IST date-aligned without double counting)
       const todayTotal = payments
-        .filter((p) => p.payment_date >= startOfToday)
+        .filter((p) => toKolkataYmd(p.actual_payment_date || p.payment_date) === todayIstStr)
         .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
-      // For Monthly: Include genuine November collections
+      // For Monthly: Include genuine current-month collections (including overdue settled this month)
       const monthTotal = payments
         .filter((p) => {
           const effectiveDate = p.actual_payment_date || p.payment_date;
-          return effectiveDate >= startOfMonth;
+          return toKolkataYmd(effectiveDate).startsWith(currentMonthPrefix);
         })
         .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
@@ -161,7 +175,7 @@ export default function ReportsPage() {
       const yearTotal = payments
         .filter((p) => {
           const effectiveDate = p.actual_payment_date || p.payment_date;
-          return effectiveDate >= startOfYear;
+          return toKolkataYmd(effectiveDate).startsWith(currentYearPrefix);
         })
         .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
@@ -673,9 +687,11 @@ export default function ReportsPage() {
                       {tx.actualDate ? (
                         <div className="flex items-center gap-1.5">
                           <span>{tx.actualDate}</span>
-                          <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200">
-                            HISTORICAL
-                          </span>
+                          {tx.isHistorical && (
+                            <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.2 rounded border border-amber-200">
+                              HISTORICAL
+                            </span>
+                          )}
                         </div>
                       ) : (
                         <span>{tx.date}</span>

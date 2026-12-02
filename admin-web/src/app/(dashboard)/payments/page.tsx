@@ -20,7 +20,13 @@ import {
   Clock,
   TrendingUp,
 } from 'lucide-react';
-import { formatCurrency, formatDate, formatTime } from '@/lib/formatters';
+import {
+  formatCurrency,
+  formatDate,
+  formatTime,
+  formatMonthYear,
+  getKolkataCurrentMonthStr,
+} from '@/lib/formatters';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 import RecordInstallmentDrawer, {
   RecordInstallmentCustomerProp,
@@ -41,6 +47,7 @@ interface PaymentItem {
   payment_date: string;
   payment_method: string;
   transaction_reference: string | null;
+  collection_reference?: string | null;
   recorded_by: string;
   status: string;
   is_historical?: boolean;
@@ -59,8 +66,12 @@ interface PendingInstallmentItem {
   installment_number: number;
   total_installments: number;
   amount: number;
+  total_due_amount: number;
   due_date: string;
   calendar_month: string;
+  overdue_count: number;
+  due_months_labels: string[];
+  has_current_month_due: boolean;
   status: string;
 }
 
@@ -97,10 +108,10 @@ export default function PaymentsPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Current Calendar Month YYYY-MM-01 & Display Month Name
-  const now = new Date();
-  const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-  const currentMonthName = now.toLocaleString('en-US', { month: 'long', year: 'numeric' });
+  // Current Calendar Month YYYY-MM-01 (Asia/Kolkata) & Display Month Name
+  const currentMonthStr = getKolkataCurrentMonthStr();
+  const [curYear, curMon] = currentMonthStr.split('-').map(Number);
+  const currentMonthName = new Date(curYear, curMon - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' });
 
   const fetchPaymentsData = useCallback(async () => {
     setIsLoading(true);
@@ -110,7 +121,8 @@ export default function PaymentsPage() {
       const supabase = getSupabaseBrowserClient();
 
       // 1. Fetch Historical Payment Ledger
-      const { data: paymentsRes, error: paymentsErr } = await supabase
+      let paymentsResData: unknown[] | null = null;
+      const primaryPaymentsRes = await supabase
         .from('payments')
         .select(`
           id,
@@ -122,6 +134,7 @@ export default function PaymentsPage() {
           payment_date,
           payment_method,
           transaction_reference,
+          collection_reference,
           recorded_by,
           payment_status,
           is_historical,
@@ -140,7 +153,47 @@ export default function PaymentsPage() {
         `)
         .order('payment_date', { ascending: false });
 
-      if (paymentsErr) throw paymentsErr;
+      if (!primaryPaymentsRes.error) {
+        paymentsResData = primaryPaymentsRes.data as unknown[];
+      } else if (
+        primaryPaymentsRes.error.code === '42703' ||
+        primaryPaymentsRes.error.message?.includes('collection_reference')
+      ) {
+        // Fallback if pre-migration column does not exist yet
+        const fallbackPaymentsRes = await supabase
+          .from('payments')
+          .select(`
+            id,
+            receipt_number,
+            customer_id,
+            scheme_id,
+            installment_number,
+            amount,
+            payment_date,
+            payment_method,
+            transaction_reference,
+            recorded_by,
+            payment_status,
+            is_historical,
+            historical_reason,
+            actual_payment_date,
+            customers (
+              id,
+              full_name,
+              customer_code,
+              phone_number
+            ),
+            schemes (
+              id,
+              scheme_code
+            )
+          `)
+          .order('payment_date', { ascending: false });
+        if (fallbackPaymentsRes.error) throw fallbackPaymentsRes.error;
+        paymentsResData = fallbackPaymentsRes.data as unknown[];
+      } else {
+        throw primaryPaymentsRes.error;
+      }
 
       // 2. Fetch Due Installments for Collection Section (up to current month, ascending by installment_number)
       const { data: currentMonthInstallmentsRes, error: currentMonthErr } = await supabase
@@ -175,7 +228,7 @@ export default function PaymentsPage() {
       if (currentMonthErr) throw currentMonthErr;
 
       // Map Historical Payments
-      const rawPayments = (paymentsRes || []) as unknown as Array<{
+      const rawPayments = (paymentsResData || []) as unknown as Array<{
         id: string;
         receipt_number: string;
         customer_id: string;
@@ -185,6 +238,7 @@ export default function PaymentsPage() {
         payment_date: string;
         payment_method: string;
         transaction_reference: string | null;
+        collection_reference?: string | null;
         recorded_by: string;
         payment_status: string;
         is_historical?: boolean;
@@ -208,6 +262,7 @@ export default function PaymentsPage() {
         payment_date: p.payment_date,
         payment_method: p.payment_method,
         transaction_reference: p.transaction_reference,
+        collection_reference: p.collection_reference ?? null,
         recorded_by: 'Admin',
         status: p.payment_status || 'SUCCESS',
         is_historical: p.is_historical ?? false,
@@ -217,7 +272,7 @@ export default function PaymentsPage() {
 
       setPayments(mappedPayments);
 
-      // Process Current Month Pending & Collection Metrics
+      // Process Current Month & Overdue Pending Collections (Grouped by Scheme)
       const rawCurrentMonth = (currentMonthInstallmentsRes || []) as unknown as Array<{
         id: string;
         scheme_id: string;
@@ -236,32 +291,41 @@ export default function PaymentsPage() {
         (item) => item.schemes?.status === 'ACTIVE'
       );
 
-      // Pending Installments: Prioritize earliest pending installment per scheme
-      // (ensuring sequential payment rule is respected in pending list)
-      const pendingByScheme = new Map<string, typeof activeCurrentMonth[0]>();
+      const pendingByScheme = new Map<string, Array<typeof activeCurrentMonth[0]>>();
       activeCurrentMonth
         .filter((item) => item.status === 'PENDING')
         .forEach((item) => {
-          if (!pendingByScheme.has(item.scheme_id)) {
-            pendingByScheme.set(item.scheme_id, item);
-          }
+          const existing = pendingByScheme.get(item.scheme_id) || [];
+          existing.push(item);
+          pendingByScheme.set(item.scheme_id, existing);
         });
 
-      const mappedPending: PendingInstallmentItem[] = Array.from(pendingByScheme.values()).map((item) => ({
-        id: item.id,
-        scheme_id: item.scheme_id,
-        customer_id: item.customer_id,
-        customer_name: item.customers?.full_name || 'Customer',
-        customer_code: item.customers?.customer_code || 'RJ-CUST',
-        phone_number: item.customers?.phone_number || '—',
-        scheme_code: item.schemes?.scheme_code || 'RJ-SCH',
-        installment_number: item.installment_number,
-        total_installments: item.schemes?.total_installments || 12,
-        amount: Number(item.installment_amount) || 1000,
-        due_date: item.due_date,
-        calendar_month: item.calendar_month,
-        status: item.status,
-      }));
+      const mappedPending: PendingInstallmentItem[] = Array.from(pendingByScheme.values()).map((items) => {
+        const earliest = items[0];
+        const overdueItems = items.filter((i) => i.calendar_month < currentMonthStr);
+        const hasCurrent = items.some((i) => i.calendar_month === currentMonthStr);
+        const totalDueAmt = items.reduce((sum, i) => sum + (Number(i.installment_amount) || 1000), 0);
+
+        return {
+          id: earliest.id,
+          scheme_id: earliest.scheme_id,
+          customer_id: earliest.customer_id,
+          customer_name: earliest.customers?.full_name || 'Customer',
+          customer_code: earliest.customers?.customer_code || 'RJ-CUST',
+          phone_number: earliest.customers?.phone_number || '—',
+          scheme_code: earliest.schemes?.scheme_code || 'RJ-SCH',
+          installment_number: earliest.installment_number,
+          total_installments: earliest.schemes?.total_installments || 12,
+          amount: Number(earliest.installment_amount) || 1000,
+          total_due_amount: totalDueAmt,
+          due_date: earliest.due_date,
+          calendar_month: earliest.calendar_month,
+          overdue_count: overdueItems.length,
+          due_months_labels: items.map((i) => `#${i.installment_number} ${formatMonthYear(i.calendar_month)}`),
+          has_current_month_due: hasCurrent,
+          status: earliest.status,
+        };
+      });
 
       setPendingInstallments(mappedPending);
 
@@ -317,14 +381,31 @@ export default function PaymentsPage() {
 
       setPaymentAttempts(mappedAttempts);
 
-      // Collection metrics for current calendar month
+      // Collection metrics for current calendar month (actual collections in IST month without double counting)
       const currentMonthActive = activeCurrentMonth.filter((item) => item.calendar_month === currentMonthStr);
       const paidItems = currentMonthActive.filter((item) => item.status === 'PAID');
       const paidCount = paidItems.length;
-      const collectedAmount = paidItems.reduce(
-        (acc, item) => acc + (Number(item.installment_amount) || 1000),
-        0
-      );
+      const currentMonthPrefix = currentMonthStr.slice(0, 7);
+      const collectedAmount = mappedPayments
+        .filter((p) => {
+          if (p.status !== 'SUCCESS') return false;
+          const dateStr = p.actual_payment_date || p.payment_date;
+          if (!dateStr) return false;
+          if (/^\d{4}-\d{2}/.test(dateStr) && !dateStr.includes('T')) {
+            return dateStr.startsWith(currentMonthPrefix);
+          }
+          try {
+            const kolkataYM = new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Asia/Kolkata',
+              year: 'numeric',
+              month: '2-digit',
+            }).format(new Date(dateStr));
+            return kolkataYM === currentMonthPrefix;
+          } catch {
+            return dateStr.startsWith(currentMonthPrefix);
+          }
+        })
+        .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
 
       setThisMonthPaidCount(paidCount);
       setThisMonthCollectedAmount(collectedAmount);
@@ -545,7 +626,9 @@ export default function PaymentsPage() {
             {pendingInstallments.map((item) => (
               <div
                 key={item.id}
-                className="luxury-card p-4 bg-white hover:border-blue-300 transition flex flex-col justify-between space-y-3.5 shadow-xs"
+                className={`luxury-card p-4 bg-white transition flex flex-col justify-between space-y-3.5 shadow-xs ${
+                  item.overdue_count > 0 ? 'border-rose-200 hover:border-rose-300' : 'hover:border-blue-300'
+                }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
@@ -554,23 +637,40 @@ export default function PaymentsPage() {
                       {item.customer_code} • {item.phone_number}
                     </div>
                   </div>
-                  <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200 shrink-0">
-                    PENDING
-                  </span>
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    {item.overdue_count > 0 && (
+                      <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200">
+                        {item.overdue_count} OVERDUE
+                      </span>
+                    )}
+                    {item.has_current_month_due && (
+                      <span className="inline-block px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                        CURRENT DUE
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-2.5 rounded-xl border border-slate-100">
                   <div>
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Installment</div>
-                    <div className="font-semibold text-slate-800">#{item.installment_number} of 12</div>
+                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Earliest Unpaid</div>
+                    <div className="font-semibold text-slate-800">
+                      #{item.installment_number} ({formatMonthYear(item.calendar_month)})
+                    </div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Amount</div>
-                    <div className="font-bold text-slate-900 font-mono">{formatCurrency(item.amount)}</div>
+                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Total Due Now</div>
+                    <div className="font-bold text-slate-900 font-mono">{formatCurrency(item.total_due_amount)}</div>
                   </div>
                   <div className="col-span-2">
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Due Date</div>
-                    <div className="font-medium text-slate-700">{formatDate(item.due_date)}</div>
+                    <div className="text-[10px] text-slate-400 uppercase font-semibold">
+                      {item.due_months_labels.length > 1 ? 'Due Installments' : 'Due Date'}
+                    </div>
+                    <div className="font-medium text-slate-700">
+                      {item.due_months_labels.length > 1
+                        ? item.due_months_labels.join(' + ')
+                        : formatDate(item.due_date)}
+                    </div>
                   </div>
                 </div>
 
@@ -580,7 +680,11 @@ export default function PaymentsPage() {
                   className="w-full py-2 px-3 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
                 >
                   <PlusCircle className="w-3.5 h-3.5" />
-                  <span>Record Payment</span>
+                  <span>
+                    {item.due_months_labels.length > 1
+                      ? `Collect ${item.due_months_labels.length} Months (${formatCurrency(item.total_due_amount)})`
+                      : 'Record Payment'}
+                  </span>
                 </button>
               </div>
             ))}
@@ -817,6 +921,14 @@ export default function PaymentsPage() {
                                 title={p.transaction_reference}
                               >
                                 {p.transaction_reference}
+                              </span>
+                            )}
+                            {p.collection_reference && (
+                              <span
+                                className="text-[9px] font-mono font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200"
+                                title="Shared Collection Batch Reference"
+                              >
+                                Batch: {p.collection_reference}
                               </span>
                             )}
                           </div>

@@ -27,10 +27,32 @@ import {
   ChevronRight,
   Lock,
 } from 'lucide-react';
-import { formatCurrency, formatDate, formatMonthYear } from '@/lib/formatters';
+import {
+  formatCurrency,
+  formatDate,
+  formatMonthYear,
+  getKolkataTodayDateStr,
+  getKolkataCurrentMonthStr,
+} from '@/lib/formatters';
 import { PaymentMethod } from '@/types/database';
-import { recordInstallmentPayment, adminUpdateSchemeStartMonth } from '@/lib/supabase/rpc';
+import {
+  recordInstallmentPayment,
+  recordInstallmentPaymentsBulk,
+  adminUpdateSchemeStartMonth,
+} from '@/lib/supabase/rpc';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
+
+function resolveDrawerTodayDate(): string {
+  const todayStr = new Date().toISOString().split('T')[0];
+  return getKolkataTodayDateStr() || todayStr;
+}
+
+function generateCollectionIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `col-${crypto.randomUUID()}`;
+  }
+  return `col-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export interface RecordInstallmentCustomerProp {
   name: string;
@@ -158,6 +180,11 @@ export default function RecordInstallmentDrawer({
   const [selectedCustomer, setSelectedCustomer] = useState<DrawerCustomer | null>(null);
   const [selectedScheme, setSelectedScheme] = useState<DrawerScheme | null>(null);
   const [selectedInstallmentNumber, setSelectedInstallmentNumber] = useState<number | null>(null);
+  const [collectionMode, setCollectionMode] = useState<'SINGLE' | 'MULTIPLE'>('SINGLE');
+  const [selectedInstallmentNumbers, setSelectedInstallmentNumbers] = useState<number[]>([]);
+  const [submissionIdempotencyKey, setSubmissionIdempotencyKey] = useState<string>(() =>
+    generateCollectionIdempotencyKey()
+  );
 
   // Starting Month Management
   const [stagedStartMonth, setStagedStartMonth] = useState<string>('');
@@ -167,22 +194,17 @@ export default function RecordInstallmentDrawer({
 
   // Payment Form State
   const [selectedMethod, setSelectedMethod] = useState<PaymentMethod>('CASH');
-  const [paymentDate, setPaymentDate] = useState(() => {
-    const today = new Date();
-    return today.toISOString().split('T')[0];
-  });
+  const [paymentDate, setPaymentDate] = useState(() => resolveDrawerTodayDate());
   const [transactionRef, setTransactionRef] = useState('');
   const [notes, setNotes] = useState('');
-  const [historicalReason, setHistoricalReason] = useState('Diwali scheme launch historical payment');
 
   // Submission & Feedback State
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Current Calendar Month YYYY-MM-01 String
-  const now = new Date();
-  const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+  // Current Calendar Month YYYY-MM-01 String (Asia/Kolkata)
+  const currentMonthStr = getKolkataCurrentMonthStr();
 
   // Reset drawer state when isOpen transitions
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
@@ -195,15 +217,19 @@ export default function RecordInstallmentDrawer({
       setSearchHasRun(false);
       setSelectedCustomer(null);
       setSelectedScheme(null);
-      setSelectedInstallmentNumber(preselectedScheme ? preselectedScheme.currentInstallmentNumber : null);
+      const initialNum = preselectedScheme ? preselectedScheme.currentInstallmentNumber : null;
+      setSelectedInstallmentNumber(initialNum);
+      setCollectionMode('SINGLE');
+      setSelectedInstallmentNumbers(initialNum ? [initialNum] : []);
+      setSubmissionIdempotencyKey(generateCollectionIdempotencyKey());
       setStagedStartMonth('');
       setIsSavingStartMonth(false);
       setStartMonthSaveSuccess(null);
       setStartMonthSaveError(null);
       setSelectedMethod('CASH');
+      setPaymentDate(resolveDrawerTodayDate());
       setTransactionRef('');
       setNotes('');
-      setHistoricalReason('Diwali scheme launch historical payment');
       setErrorMessage(null);
       setSuccessMessage(null);
       setIsSubmitting(false);
@@ -482,17 +508,12 @@ export default function RecordInstallmentDrawer({
         : (preselectedScheme?.currentInstallmentNumber || 1);
 
       setSelectedInstallmentNumber(resolvedInstallmentNum);
+      setCollectionMode('SINGLE');
+      setSelectedInstallmentNumbers(earliestUnpaid ? [earliestUnpaid.installment_number] : []);
+      setSubmissionIdempotencyKey(generateCollectionIdempotencyKey());
 
-      // Requirement 12: Never automatically backdate actual payment date. Retain real transaction date.
-      const todayStr = new Date().toISOString().split('T')[0];
-      setPaymentDate(todayStr);
-
-      const target = mappedInsts.find((i) => i.installment_number === resolvedInstallmentNum);
-      if (target && target.calendar_month < currentMonthStr) {
-        setHistoricalReason((prev) => prev || `Diwali scheme ${formatMonthYear(target.calendar_month)} historical payment`);
-      } else {
-        setHistoricalReason('');
-      }
+      // Retain real IST transaction date (never silently backdate)
+      setPaymentDate(resolveDrawerTodayDate());
 
       // Sync customer schemes list if present
       setSelectedCustomer((prevCust) => {
@@ -508,7 +529,7 @@ export default function RecordInstallmentDrawer({
       console.error('Failed to reload scheme data:', err);
       return null;
     }
-  }, [currentMonthStr, preselectedScheme]);
+  }, [preselectedScheme]);
 
   // Load preselected scheme with full installments if provided as a prop
   useEffect(() => {
@@ -723,10 +744,30 @@ export default function RecordInstallmentDrawer({
     return displayedInstallments.find((i) => i.status !== 'PAID') || null;
   }, [displayedInstallments]);
 
-  // Eligibility Evaluation of Installments
+  // Eligibility Evaluation & Categorization of Installments (Overdue vs Current vs Upcoming)
   const pendingInstallments = useMemo(() => {
     return displayedInstallments.filter((i) => i.status === 'PENDING');
   }, [displayedInstallments]);
+
+  const overdueInstallments = useMemo(() => {
+    return displayedInstallments.filter(
+      (i) => i.status === 'PENDING' && i.calendar_month < currentMonthStr
+    );
+  }, [displayedInstallments, currentMonthStr]);
+
+  const currentMonthDueInstallment = useMemo(() => {
+    return (
+      displayedInstallments.find(
+        (i) => i.status === 'PENDING' && i.calendar_month === currentMonthStr
+      ) || null
+    );
+  }, [displayedInstallments, currentMonthStr]);
+
+  const upcomingInstallments = useMemo(() => {
+    return displayedInstallments.filter(
+      (i) => i.status === 'PENDING' && i.calendar_month > currentMonthStr
+    );
+  }, [displayedInstallments, currentMonthStr]);
 
   const eligiblePendingInstallments = useMemo(() => {
     return displayedInstallments.filter(
@@ -757,7 +798,7 @@ export default function RecordInstallmentDrawer({
     isNextInstallmentFutureMonth
   );
 
-  // Resolved Installment Number to Pay
+  // Resolved Installment Number to Pay (oldest unpaid installment is always first)
   const activeInstallmentNumber = useMemo(() => {
     if (earliestUnpaidInstallment) {
       // Sequential payment rule: earlier installments must be settled first
@@ -781,17 +822,66 @@ export default function RecordInstallmentDrawer({
     return paidMonths + 1;
   }, [earliestUnpaidInstallment, selectedInstallmentNumber, preselectedScheme, eligiblePendingInstallments, pendingInstallments, paidMonths]);
 
-  // Installment details for the selected installment
+  // Resolved Consecutive Selection List (respects SINGLE vs MULTIPLE & prevents skipping)
+  const resolvedSelectedNumbers = useMemo(() => {
+    if (eligiblePendingInstallments.length === 0) {
+      return activeInstallmentNumber ? [activeInstallmentNumber] : [];
+    }
+
+    const earliestNum = eligiblePendingInstallments[0].installment_number;
+    if (collectionMode === 'SINGLE') {
+      return [earliestNum];
+    }
+
+    // In MULTIPLE mode, build consecutive slice starting from earliestNum
+    const eligibleSet = new Set(eligiblePendingInstallments.map((i) => i.installment_number));
+    const validSelected = selectedInstallmentNumbers
+      .filter((n) => eligibleSet.has(n))
+      .sort((a, b) => a - b);
+
+    if (validSelected.length === 0 || validSelected[0] !== earliestNum) {
+      return [earliestNum];
+    }
+
+    const consecutive: number[] = [earliestNum];
+    for (let i = 1; i < validSelected.length; i++) {
+      if (validSelected[i] === consecutive[consecutive.length - 1] + 1) {
+        consecutive.push(validSelected[i]);
+      } else {
+        break;
+      }
+    }
+    return consecutive;
+  }, [eligiblePendingInstallments, collectionMode, selectedInstallmentNumbers, activeInstallmentNumber]);
+
+  const selectedInstallmentObjects = useMemo(() => {
+    const numSet = new Set(resolvedSelectedNumbers);
+    return displayedInstallments.filter((i) => numSet.has(i.installment_number));
+  }, [displayedInstallments, resolvedSelectedNumbers]);
+
+  const totalCollectionAmount = useMemo(() => {
+    if (selectedInstallmentObjects.length > 0) {
+      return selectedInstallmentObjects.reduce(
+        (sum, inst) => sum + (Number(inst.installment_amount) || 1000),
+        0
+      );
+    }
+    return 1000;
+  }, [selectedInstallmentObjects]);
+
+  // Installment details for the primary selected installment
   const currentInstallmentObj = useMemo(() => {
     return displayedInstallments.find((i) => i.installment_number === activeInstallmentNumber);
   }, [displayedInstallments, activeInstallmentNumber]);
 
-  const isSelectedHistorical = useMemo(() => {
-    if (!currentInstallmentObj) return false;
-    return currentInstallmentObj.calendar_month < currentMonthStr;
-  }, [currentInstallmentObj, currentMonthStr]);
-
   const isSelectedInstallmentPayable = useMemo(() => {
+    if (selectedInstallmentObjects.length > 0 && earliestUnpaidInstallment) {
+      const allEligible = selectedInstallmentObjects.every(
+        (inst) => inst.status === 'PENDING' && inst.calendar_month <= currentMonthStr
+      );
+      const startsAtEarliest = selectedInstallmentObjects[0].installment_number === earliestUnpaidInstallment.installment_number;
+      return allEligible && startsAtEarliest;
+    }
     if (currentInstallmentObj) {
       const isPriorUnpaid = Boolean(
         earliestUnpaidInstallment &&
@@ -804,40 +894,124 @@ export default function RecordInstallmentDrawer({
       );
     }
     return !isCurrentMonthPaid;
-  }, [currentInstallmentObj, isCurrentMonthPaid, currentMonthStr, earliestUnpaidInstallment]);
+  }, [selectedInstallmentObjects, currentInstallmentObj, isCurrentMonthPaid, currentMonthStr, earliestUnpaidInstallment]);
 
-  // Handler: Select installment and update corresponding date defaults
-  const handleSelectInstallment = useCallback(
-    (installmentNum: number | null) => {
-      if (
-        installmentNum !== null &&
-        earliestUnpaidInstallment &&
-        installmentNum > earliestUnpaidInstallment.installment_number
-      ) {
+  // Switch between Single and Multiple Collection Options
+  const handleCollectionModeChange = useCallback(
+    (mode: 'SINGLE' | 'MULTIPLE') => {
+      setCollectionMode(mode);
+      setErrorMessage(null);
+      setSubmissionIdempotencyKey(generateCollectionIdempotencyKey());
+      if (eligiblePendingInstallments.length === 0) {
+        setSelectedInstallmentNumbers([]);
+        return;
+      }
+      if (mode === 'SINGLE') {
+        const earliestNum = eligiblePendingInstallments[0].installment_number;
+        setSelectedInstallmentNumber(earliestNum);
+        setSelectedInstallmentNumbers([earliestNum]);
+      } else {
+        // Pre-select all consecutive eligible installments up to current month
+        const allEligibleNums = eligiblePendingInstallments.map((i) => i.installment_number);
+        setSelectedInstallmentNumber(allEligibleNums[0]);
+        setSelectedInstallmentNumbers(allEligibleNums);
+      }
+    },
+    [eligiblePendingInstallments]
+  );
+
+  // Toggle / extend consecutive selection in Multiple mode
+  const handleToggleMultiInstallment = useCallback(
+    (installmentNum: number) => {
+      if (!earliestUnpaidInstallment) return;
+      const targetInst = displayedInstallments.find((i) => i.installment_number === installmentNum);
+      if (!targetInst) return;
+
+      if (targetInst.status === 'PAID') {
+        setErrorMessage(`Installment #${installmentNum} is already paid.`);
+        return;
+      }
+
+      if (targetInst.calendar_month > currentMonthStr) {
         setErrorMessage(
-          `Installment #${installmentNum} is locked. Prior Installment #${earliestUnpaidInstallment.installment_number} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}) must be paid first.`
+          `Installment #${installmentNum} (${formatMonthYear(targetInst.calendar_month)}) is scheduled for a future calendar month and cannot be paid yet.`
         );
         return;
       }
 
-      setSelectedInstallmentNumber(installmentNum);
-      setErrorMessage(null);
-      if (installmentNum === null) return;
-
-      const inst = displayedInstallments.find((i) => i.installment_number === installmentNum);
-      if (inst) {
-        // Requirement 12: Never automatically backdate actual payment date. Retain real transaction date.
-        const todayStr = new Date().toISOString().split('T')[0];
-        setPaymentDate(todayStr);
-
-        if (inst.calendar_month < currentMonthStr) {
-          setHistoricalReason((prev) => prev || `Diwali scheme ${formatMonthYear(inst.calendar_month)} historical payment`);
-        } else {
-          setHistoricalReason('');
+      const earliestNum = earliestUnpaidInstallment.installment_number;
+      if (installmentNum === earliestNum) {
+        if (resolvedSelectedNumbers.length > 1) {
+          setErrorMessage(
+            `Cannot skip unpaid Installment #${earliestNum} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}). Earlier unpaid installments must be included first.`
+          );
         }
+        return;
       }
+
+      const currentlySelected = resolvedSelectedNumbers.includes(installmentNum);
+      let nextNums: number[] = [];
+
+      if (currentlySelected) {
+        // Clicking an already-selected installment > earliest shrinks selection up to (installmentNum - 1)
+        nextNums = eligiblePendingInstallments
+          .filter((i) => i.installment_number >= earliestNum && i.installment_number < installmentNum)
+          .map((i) => i.installment_number);
+      } else {
+        // Selecting an eligible installment > earliest automatically includes consecutive range [earliest..installmentNum]
+        nextNums = eligiblePendingInstallments
+          .filter((i) => i.installment_number >= earliestNum && i.installment_number <= installmentNum)
+          .map((i) => i.installment_number);
+      }
+
+      setCollectionMode(nextNums.length > 1 ? 'MULTIPLE' : 'SINGLE');
+      setSelectedInstallmentNumbers(nextNums);
+      setSelectedInstallmentNumber(earliestNum);
+      setSubmissionIdempotencyKey(generateCollectionIdempotencyKey());
+      setErrorMessage(null);
     },
-    [displayedInstallments, currentMonthStr, earliestUnpaidInstallment]
+    [earliestUnpaidInstallment, displayedInstallments, currentMonthStr, resolvedSelectedNumbers, eligiblePendingInstallments]
+  );
+
+  // Handler: Select installment and update corresponding date defaults
+  const handleSelectInstallment = useCallback(
+    (installmentNum: number | null) => {
+      if (installmentNum === null) {
+        setSelectedInstallmentNumber(null);
+        setSelectedInstallmentNumbers([]);
+        setErrorMessage(null);
+        return;
+      }
+
+      if (collectionMode === 'MULTIPLE' && eligiblePendingInstallments.length > 1) {
+        handleToggleMultiInstallment(installmentNum);
+        return;
+      }
+
+      if (
+        earliestUnpaidInstallment &&
+        installmentNum > earliestUnpaidInstallment.installment_number
+      ) {
+        const target = displayedInstallments.find((i) => i.installment_number === installmentNum);
+        if (target && target.status === 'PENDING' && target.calendar_month <= currentMonthStr) {
+          setErrorMessage(
+            `Installment #${installmentNum} is locked in Single mode. Prior Installment #${earliestUnpaidInstallment.installment_number} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}) must be paid first, or switch to Multiple Installments to pay them together.`
+          );
+        } else {
+          setErrorMessage(
+            `Installment #${installmentNum} is locked. Prior Installment #${earliestUnpaidInstallment.installment_number} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}) must be paid first.`
+          );
+        }
+        return;
+      }
+
+      setSelectedInstallmentNumber(installmentNum);
+      setSelectedInstallmentNumbers([installmentNum]);
+      setSubmissionIdempotencyKey(generateCollectionIdempotencyKey());
+      setErrorMessage(null);
+      setPaymentDate(resolveDrawerTodayDate());
+    },
+    [displayedInstallments, currentMonthStr, earliestUnpaidInstallment, collectionMode, eligiblePendingInstallments.length, handleToggleMultiInstallment]
   );
 
   const currentMonthDisplayName = useMemo(() => {
@@ -869,6 +1043,8 @@ export default function RecordInstallmentDrawer({
       // Multiple schemes exist (or 0 eligible): do NOT silently default! Staff must explicitly choose.
       setSelectedScheme(null);
       setSelectedInstallmentNumber(null);
+      setSelectedInstallmentNumbers([]);
+      setCollectionMode('SINGLE');
     }
   };
 
@@ -881,16 +1057,21 @@ export default function RecordInstallmentDrawer({
     setStartMonthSaveError(null);
     setStartMonthSaveSuccess(null);
     setErrorMessage(null);
+    setCollectionMode('SINGLE');
+    setSubmissionIdempotencyKey(generateCollectionIdempotencyKey());
 
-    // Find earliest eligible pending installment
+    // Find earliest eligible pending installment (overdue first)
     const eligible = scheme.scheme_installments.filter(
       (i) => i.status === 'PENDING' && i.calendar_month <= currentMonthStr
     );
 
     if (eligible.length > 0) {
-      handleSelectInstallment(eligible[0].installment_number);
+      setSelectedInstallmentNumber(eligible[0].installment_number);
+      setSelectedInstallmentNumbers([eligible[0].installment_number]);
+      setPaymentDate(resolveDrawerTodayDate());
     } else {
-      handleSelectInstallment(null);
+      setSelectedInstallmentNumber(null);
+      setSelectedInstallmentNumbers([]);
     }
   };
 
@@ -899,6 +1080,8 @@ export default function RecordInstallmentDrawer({
     setSelectedCustomer(null);
     setSelectedScheme(null);
     setSelectedInstallmentNumber(null);
+    setSelectedInstallmentNumbers([]);
+    setCollectionMode('SINGLE');
     setStagedStartMonth('');
     setStartMonthSaveError(null);
     setStartMonthSaveSuccess(null);
@@ -910,6 +1093,8 @@ export default function RecordInstallmentDrawer({
   const handleResetScheme = () => {
     setSelectedScheme(null);
     setSelectedInstallmentNumber(null);
+    setSelectedInstallmentNumbers([]);
+    setCollectionMode('SINGLE');
     setStagedStartMonth('');
     setStartMonthSaveError(null);
     setStartMonthSaveSuccess(null);
@@ -955,80 +1140,119 @@ export default function RecordInstallmentDrawer({
       }
     }
 
-    // 4. Validate Installment Selection
-    if (!activeInstallmentNumber || activeInstallmentNumber < 1 || activeInstallmentNumber > 12) {
-      setErrorMessage('Please select a valid installment number (1-12).');
+    // 4. Validate Installment Selection (Single or Multiple Consecutive)
+    const numsToPay = [...resolvedSelectedNumbers].sort((a, b) => a - b);
+    if (numsToPay.length === 0 || numsToPay.some((n) => n < 1 || n > 12)) {
+      setErrorMessage('Please select at least one valid installment number (1-12).');
       return;
     }
 
-    // 5. Cross-validate installment with selected scheme
-    const targetInst = activeSchemeInstallments.find(
-      (i) => i.installment_number === activeInstallmentNumber
-    );
-
-    if (selectedScheme && targetInst) {
-      if (targetInst.scheme_id !== selectedScheme.id) {
-        setErrorMessage('Validation error: Installment does not belong to the selected scheme.');
+    // Ensure consecutive without skipping
+    for (let i = 1; i < numsToPay.length; i++) {
+      if (numsToPay[i] !== numsToPay[i - 1] + 1) {
+        setErrorMessage('Selected installments must be consecutive without skipping any unpaid months.');
         return;
       }
+    }
 
-      if (targetInst.status === 'PAID') {
-        setErrorMessage(`Installment #${activeInstallmentNumber} has already been paid.`);
-        return;
-      }
-
-      if (earliestUnpaidInstallment && targetInst.installment_number > earliestUnpaidInstallment.installment_number) {
+    // 5. Cross-validate every installment with selected scheme
+    if (selectedScheme) {
+      if (earliestUnpaidInstallment && numsToPay[0] > earliestUnpaidInstallment.installment_number) {
         setErrorMessage(
-          `Installment #${targetInst.installment_number} cannot be paid before earlier Installment #${earliestUnpaidInstallment.installment_number} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}) is settled.`
+          `Installment #${numsToPay[0]} cannot be paid before earlier Installment #${earliestUnpaidInstallment.installment_number} (${formatMonthYear(earliestUnpaidInstallment.calendar_month)}) is settled.`
         );
         return;
       }
 
-      if (targetInst.calendar_month > currentMonthStr) {
-        setErrorMessage(
-          `Installment #${activeInstallmentNumber} for calendar month ${formatMonthYear(targetInst.calendar_month)} cannot be paid before that month begins.`
-        );
-        return;
+      for (const instNum of numsToPay) {
+        const targetInst = activeSchemeInstallments.find((i) => i.installment_number === instNum);
+        if (!targetInst) {
+          setErrorMessage(`Installment #${instNum} could not be found in this scheme.`);
+          return;
+        }
+        if (targetInst.scheme_id !== selectedScheme.id) {
+          setErrorMessage('Validation error: Installment does not belong to the selected scheme.');
+          return;
+        }
+        if (targetInst.status === 'PAID') {
+          setErrorMessage(`Installment #${instNum} has already been paid.`);
+          return;
+        }
+        if (targetInst.calendar_month > currentMonthStr) {
+          setErrorMessage(
+            `Installment #${instNum} for calendar month ${formatMonthYear(targetInst.calendar_month)} cannot be paid before that month begins.`
+          );
+          return;
+        }
       }
     } else if (!isSelectedInstallmentPayable) {
-      setErrorMessage("Selected installment cannot be paid at this time.");
+      setErrorMessage('Selected installment cannot be paid at this time.');
       return;
     }
 
-    // Validate payment date
-    const todayStr = new Date().toISOString().split('T')[0];
-    if (paymentDate > todayStr) {
+    // Validate actual payment date in Asia/Kolkata
+    const todayIstStr = resolveDrawerTodayDate();
+    if (paymentDate > todayIstStr) {
       setErrorMessage('Actual payment date cannot be in the future.');
       return;
     }
-
-    const isHistorical = targetInst ? targetInst.calendar_month < currentMonthStr : isSelectedHistorical;
-    if (isHistorical) {
-      if (selectedScheme && paymentDate < selectedScheme.start_month) {
-        setErrorMessage(
-          `Actual payment date (${formatDate(paymentDate)}) cannot precede scheme start month (${formatDate(selectedScheme.start_month)}).`
-        );
-        return;
-      }
-      if (!historicalReason.trim() || historicalReason.trim().length < 5) {
-        setErrorMessage('A historical reason (minimum 5 characters) is required for recording prior-month payments.');
-        return;
-      }
+    if (selectedScheme && paymentDate < selectedScheme.start_month) {
+      setErrorMessage(
+        `Actual payment date (${formatDate(paymentDate)}) cannot precede scheme start month (${formatDate(selectedScheme.start_month)}).`
+      );
+      return;
     }
 
     // 6. Execute Supabase RPC
     setIsSubmitting(true);
     setErrorMessage(null);
 
+    if (numsToPay.length > 1) {
+      const bulkResponse = await recordInstallmentPaymentsBulk({
+        p_scheme_id: activeSchemeId,
+        p_installment_numbers: numsToPay,
+        p_payment_method: selectedMethod,
+        p_transaction_reference: transactionRef.trim() || `${selectedMethod}-COUNTER`,
+        p_notes: notes.trim() || null,
+        p_actual_payment_date: paymentDate || null,
+        p_idempotency_key: submissionIdempotencyKey,
+      });
+
+      setIsSubmitting(false);
+
+      if (bulkResponse.error || !bulkResponse.data) {
+        setErrorMessage(bulkResponse.error || 'Failed to record bulk installment collection.');
+        return;
+      }
+
+      const receiptsList = bulkResponse.data.receipt_numbers || [bulkResponse.data.receipt_number];
+      const colRef = bulkResponse.data.collection_reference;
+      const primaryReceipt = receiptsList[0] || `RJ-RCP-${new Date().getFullYear()}-RECORDED`;
+      setSuccessMessage(
+        `${numsToPay.length} installments collected (${formatCurrency(bulkResponse.data.total_amount)})! Receipts: ${receiptsList.join(', ')}${colRef ? ` • Ref: ${colRef}` : ''}`
+      );
+
+      if (onSuccess) {
+        onSuccess(primaryReceipt);
+      }
+
+      setTimeout(() => {
+        setSuccessMessage(null);
+        onClose();
+      }, 1400);
+      return;
+    }
+
+    // Single-installment collection (compatible with existing single RPC)
     const response = await recordInstallmentPayment({
       p_scheme_id: activeSchemeId,
-      p_installment_number: activeInstallmentNumber,
+      p_installment_number: numsToPay[0],
       p_payment_method: selectedMethod,
       p_transaction_reference: transactionRef.trim() || `${selectedMethod}-COUNTER`,
       p_notes: notes.trim() || null,
       p_actual_payment_date: paymentDate || null,
-      p_is_historical: isHistorical,
-      p_historical_reason: isHistorical ? historicalReason.trim() : null,
+      p_is_historical: false,
+      p_historical_reason: null,
     });
 
     setIsSubmitting(false);
@@ -1038,7 +1262,7 @@ export default function RecordInstallmentDrawer({
       return;
     }
 
-    const receiptNum = response.data?.receipt_number || `RJ-RCP-${now.getFullYear()}-RECORDED`;
+    const receiptNum = response.data?.receipt_number || `RJ-RCP-${new Date().getFullYear()}-RECORDED`;
     setSuccessMessage(`Installment payment recorded successfully! Receipt #${receiptNum}`);
 
     if (onSuccess) {
@@ -1652,6 +1876,145 @@ export default function RecordInstallmentDrawer({
                       </div>
                     </div>
 
+                    {/* Categorized Overdue vs Current vs Upcoming Breakdown */}
+                    {displayedInstallments.length > 0 && (overdueInstallments.length > 0 || currentMonthDueInstallment || upcomingInstallments.length > 0) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className={`p-2.5 rounded-xl border text-xs ${overdueInstallments.length > 0 ? 'bg-rose-50/70 border-rose-200 text-rose-900' : 'bg-slate-50 border-slate-200 text-slate-500'}`}>
+                          <div className="text-[10px] font-bold uppercase tracking-wider">Overdue</div>
+                          <div className="font-bold mt-0.5">
+                            {overdueInstallments.length > 0
+                              ? `${overdueInstallments.length} Month${overdueInstallments.length > 1 ? 's' : ''} (${formatCurrency(overdueInstallments.length * 1000)})`
+                              : 'None'}
+                          </div>
+                          {overdueInstallments.length > 0 && (
+                            <div className="text-[10px] text-rose-700 mt-0.5 truncate">
+                              {overdueInstallments.map((i) => `#${i.installment_number} ${formatMonthYear(i.calendar_month)}`).join(', ')}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className={`p-2.5 rounded-xl border text-xs ${currentMonthDueInstallment ? 'bg-amber-50/70 border-amber-200 text-amber-900' : 'bg-emerald-50/50 border-emerald-200 text-emerald-800'}`}>
+                          <div className="text-[10px] font-bold uppercase tracking-wider">Current Month</div>
+                          <div className="font-bold mt-0.5">
+                            {currentMonthDueInstallment
+                              ? `#${currentMonthDueInstallment.installment_number} ${formatMonthYear(currentMonthDueInstallment.calendar_month)}`
+                              : 'Settled / N/A'}
+                          </div>
+                          <div className="text-[10px] opacity-80 mt-0.5">
+                            {currentMonthDueInstallment ? formatCurrency(currentMonthDueInstallment.installment_amount || 1000) : 'Up to date'}
+                          </div>
+                        </div>
+
+                        <div className="p-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-600 text-xs">
+                          <div className="text-[10px] font-bold uppercase tracking-wider">Upcoming (Locked)</div>
+                          <div className="font-bold mt-0.5">
+                            {upcomingInstallments.length} Month{upcomingInstallments.length === 1 ? '' : 's'}
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            {upcomingInstallments.length > 0
+                              ? `Next: ${formatMonthYear(upcomingInstallments[0].calendar_month)}`
+                              : 'Final cycle reached'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Collection Option Toggle (Single vs Multiple Consecutive Installments) */}
+                    {eligiblePendingInstallments.length > 1 && (
+                      <div className="space-y-2 p-3 rounded-xl bg-blue-50/60 border border-blue-200">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-blue-950 uppercase tracking-wider">
+                            Collection Option ({eligiblePendingInstallments.length} Due Months Available)
+                          </span>
+                          <span className="text-[10px] font-mono font-bold text-blue-700">
+                            Max Due: {formatCurrency(eligiblePendingInstallments.length * 1000)}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCollectionModeChange('SINGLE')}
+                            className={`p-2 rounded-xl border text-left transition cursor-pointer ${
+                              collectionMode === 'SINGLE'
+                                ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="text-xs font-bold">Single Installment</div>
+                            <div className={`text-[10px] mt-0.5 ${collectionMode === 'SINGLE' ? 'text-blue-100' : 'text-slate-500'}`}>
+                              Oldest unpaid (#{eligiblePendingInstallments[0].installment_number} {formatMonthYear(eligiblePendingInstallments[0].calendar_month)}) • ₹1,000
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleCollectionModeChange('MULTIPLE')}
+                            className={`p-2 rounded-xl border text-left transition cursor-pointer ${
+                              collectionMode === 'MULTIPLE'
+                                ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="text-xs font-bold">Multiple Installments</div>
+                            <div className={`text-[10px] mt-0.5 ${collectionMode === 'MULTIPLE' ? 'text-blue-100' : 'text-slate-500'}`}>
+                              Overdue + Current ({eligiblePendingInstallments.length} × ₹1,000 = {formatCurrency(eligiblePendingInstallments.length * 1000)})
+                            </div>
+                          </button>
+                        </div>
+
+                        {/* Consecutive Multi-Select Checkboxes */}
+                        {collectionMode === 'MULTIPLE' && (
+                          <div className="pt-2 border-t border-blue-200/70 space-y-1.5">
+                            <div className="text-[10px] font-semibold text-blue-900">
+                              Select consecutive unpaid installments up to {formatMonthYear(currentMonthStr)} (oldest unpaid included automatically):
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                              {eligiblePendingInstallments.map((inst) => {
+                                const isChecked = resolvedSelectedNumbers.includes(inst.installment_number);
+                                const isOldest = inst.installment_number === eligiblePendingInstallments[0].installment_number;
+                                const isOverdue = inst.calendar_month < currentMonthStr;
+
+                                return (
+                                  <button
+                                    key={inst.id}
+                                    type="button"
+                                    onClick={() => handleToggleMultiInstallment(inst.installment_number)}
+                                    className={`px-2.5 py-2 rounded-lg border text-left text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
+                                      isChecked
+                                        ? 'bg-white border-blue-600 ring-1 ring-blue-600/30 text-slate-900 font-semibold'
+                                        : 'bg-white/70 border-slate-200 text-slate-600 hover:border-blue-300'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span
+                                        className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                                          isChecked ? 'bg-blue-600 border-blue-600 text-white' : 'bg-white border-slate-300'
+                                        }`}
+                                      >
+                                        {isChecked && <Check className="w-3 h-3 stroke-[3]" />}
+                                      </span>
+                                      <span className="truncate">
+                                        #{inst.installment_number} {formatMonthYear(inst.calendar_month)}
+                                      </span>
+                                    </div>
+                                    <span
+                                      className={`text-[9px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                                        isOverdue
+                                          ? 'bg-rose-100 text-rose-800'
+                                          : 'bg-blue-100 text-blue-800'
+                                      }`}
+                                    >
+                                      {isOldest && isOverdue ? 'OVERDUE • 1ST' : isOverdue ? 'OVERDUE' : 'CURRENT'}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* Installment Selector Dropdown (When multiple pending installments exist) */}
                     {displayedInstallments.length > 0 && (
                       <div>
@@ -1669,12 +2032,18 @@ export default function RecordInstallmentDrawer({
                               earliestUnpaidInstallment && inst.installment_number > earliestUnpaidInstallment.installment_number
                             );
                             const isFuture = !isPaid && inst.calendar_month > currentMonthStr;
-                            const isPayable = !isPaid && !isPriorUnpaid && !isFuture;
+                            const isOverdue = !isPaid && inst.calendar_month < currentMonthStr;
+                            const isPayable =
+                              !isPaid &&
+                              !isFuture &&
+                              (!isPriorUnpaid || collectionMode === 'MULTIPLE');
 
-                            let statusSuffix = '(Due Now)';
+                            let statusSuffix = '(Due Now — Current Month)';
                             if (isPaid) statusSuffix = '(✓ Paid)';
                             else if (isFuture) statusSuffix = '(Locked - Future Month)';
-                            else if (isPriorUnpaid) statusSuffix = `(Locked - Pay Month #${earliestUnpaidInstallment?.installment_number} First)`;
+                            else if (isOverdue && !isPriorUnpaid) statusSuffix = '(Overdue — Oldest Unpaid)';
+                            else if (isOverdue && isPriorUnpaid) statusSuffix = collectionMode === 'MULTIPLE' ? '(Overdue — Select Consecutively)' : `(Locked - Pay Month #${earliestUnpaidInstallment?.installment_number} First)`;
+                            else if (isPriorUnpaid) statusSuffix = collectionMode === 'MULTIPLE' ? '(Current — Include in Bulk)' : `(Locked - Pay Month #${earliestUnpaidInstallment?.installment_number} First)`;
 
                             return (
                               <option
@@ -1700,12 +2069,16 @@ export default function RecordInstallmentDrawer({
                         <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
                           {displayedInstallments.map((inst) => {
                             const isPaid = inst.status === 'PAID';
-                            const isSelected = inst.installment_number === activeInstallmentNumber;
+                            const isSelected = resolvedSelectedNumbers.includes(inst.installment_number);
                             const isPriorUnpaid = Boolean(
                               earliestUnpaidInstallment && inst.installment_number > earliestUnpaidInstallment.installment_number
                             );
                             const isFuture = !isPaid && inst.calendar_month > currentMonthStr;
-                            const isPayable = !isPaid && !isPriorUnpaid && !isFuture;
+                            const isOverdue = !isPaid && inst.calendar_month < currentMonthStr;
+                            const isPayable =
+                              !isPaid &&
+                              !isFuture &&
+                              (!isPriorUnpaid || collectionMode === 'MULTIPLE');
 
                             return (
                               <button
@@ -1715,9 +2088,11 @@ export default function RecordInstallmentDrawer({
                                 onClick={() => handleSelectInstallment(inst.installment_number)}
                                 className={`p-1.5 rounded-lg border text-center transition flex flex-col items-center justify-center gap-0.5 ${
                                   isSelected
-                                    ? 'border-blue-600 bg-blue-50 text-blue-900 ring-2 ring-blue-600/20 font-bold'
+                                    ? 'border-blue-600 bg-blue-50 text-blue-900 ring-2 ring-blue-600/20 font-bold cursor-pointer'
                                     : isPaid
                                     ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : isOverdue && isPayable
+                                    ? 'border-rose-300 bg-rose-50/70 text-rose-900 hover:border-rose-500 cursor-pointer'
                                     : isPayable
                                     ? 'border-amber-300 bg-amber-50/70 text-amber-900 hover:border-amber-500 cursor-pointer'
                                     : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed opacity-60'
@@ -1725,20 +2100,27 @@ export default function RecordInstallmentDrawer({
                                 title={`Installment #${inst.installment_number} - ${formatMonthYear(inst.calendar_month)} (${
                                   isPaid
                                     ? 'Paid'
+                                    : isFuture
+                                    ? 'Upcoming (Future Month)'
+                                    : isOverdue
+                                    ? 'Overdue'
                                     : isPriorUnpaid
                                     ? `Locked - Pay Month #${earliestUnpaidInstallment?.installment_number} First`
-                                    : isFuture
-                                    ? 'Future Month'
-                                    : 'Due'
+                                    : 'Current Month Due'
                                 })`}
                               >
                                 <span className="text-[10px] font-mono">#{inst.installment_number}</span>
+                                <span className="text-[8px] font-medium opacity-75 truncate w-full">
+                                  {formatMonthYear(inst.calendar_month).split(' ')[0]}
+                                </span>
                                 {isPaid ? (
                                   <Check className="w-3 h-3 text-emerald-600" />
-                                ) : isFuture || isPriorUnpaid ? (
+                                ) : isFuture || (isPriorUnpaid && collectionMode === 'SINGLE') ? (
                                   <Lock className="w-2.5 h-2.5 text-slate-400" />
+                                ) : isOverdue ? (
+                                  <span className="text-[8px] font-bold text-rose-700">OVERDUE</span>
                                 ) : (
-                                  <span className="text-[9px] font-bold text-amber-800">DUE</span>
+                                  <span className="text-[8px] font-bold text-amber-800">DUE</span>
                                 )}
                               </button>
                             );
@@ -1747,54 +2129,67 @@ export default function RecordInstallmentDrawer({
                       </div>
                     )}
 
-                    {/* Installment Month & Actual Payment Date Breakdown */}
+                    {/* Installment Month, Selected Months Summary & Actual Payment Date Breakdown */}
                     <div className="space-y-3 pt-2">
                       <div className="p-3 bg-slate-50 rounded-xl border border-slate-200/80 space-y-2">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-semibold text-slate-500">Installment Allocation:</span>
-                          <span className="font-bold text-slate-900">
-                            {currentInstallmentObj
-                              ? `Month #${currentInstallmentObj.installment_number} (${formatMonthYear(currentInstallmentObj.calendar_month)})`
-                              : currentMonthDisplayName}
+                        <div className="flex items-start justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-500 shrink-0">
+                            {selectedInstallmentObjects.length > 1 ? 'Selected Months:' : 'Installment Allocation:'}
                           </span>
+                          <div className="text-right">
+                            {selectedInstallmentObjects.length > 0 ? (
+                              <div className="flex flex-wrap justify-end gap-1">
+                                {selectedInstallmentObjects.map((inst) => (
+                                  <span
+                                    key={inst.id}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                                      inst.calendar_month < currentMonthStr
+                                        ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                        : 'bg-blue-50 text-blue-900 border-blue-200'
+                                    }`}
+                                  >
+                                    #{inst.installment_number} {formatMonthYear(inst.calendar_month)}
+                                    {inst.calendar_month < currentMonthStr ? ' (Overdue)' : ''}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className="font-bold text-slate-900">{currentMonthDisplayName}</span>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-semibold text-slate-500">Installment Due Date:</span>
-                          <span className="text-slate-700 font-mono">
-                            {currentInstallmentObj ? formatDate(currentInstallmentObj.due_date) : '-'}
-                          </span>
-                        </div>
+
+                        {selectedInstallmentObjects.length > 1 ? (
+                          <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-200/60">
+                            <span className="font-semibold text-slate-500">Collection Breakdown:</span>
+                            <span className="font-bold text-blue-900 font-mono">
+                              {selectedInstallmentObjects.length} × ₹ 1,000 = {formatCurrency(totalCollectionAmount)} ({selectedInstallmentObjects.length} Receipts)
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-slate-500">Installment Due Date:</span>
+                            <span className="text-slate-700 font-mono">
+                              {currentInstallmentObj ? formatDate(currentInstallmentObj.due_date) : '-'}
+                            </span>
+                          </div>
+                        )}
+
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-semibold text-slate-500">Entry System Time:</span>
                           <span className="text-slate-500 font-mono text-[11px]">
-                            Today (Un-falsified Audit Log)
+                            Today IST (Un-falsified Audit Log)
                           </span>
                         </div>
                       </div>
 
-                      {/* Historical Payment Banner & Reason */}
-                      {isSelectedHistorical && (
-                        <div className="p-3 bg-amber-50/80 rounded-xl border border-amber-200/80 space-y-2">
-                          <div className="flex items-center gap-1.5 text-amber-900 font-bold text-xs">
-                            <Calendar className="w-3.5 h-3.5 text-amber-700" />
-                            <span>Historical Prior-Month Payment</span>
-                          </div>
-                          <p className="text-[11px] text-amber-800 leading-relaxed">
-                            This installment belongs to <strong>{currentInstallmentObj ? formatMonthYear(currentInstallmentObj.calendar_month) : 'prior month'}</strong>.
-                            Recording this payment will allocate it to Month #{activeInstallmentNumber} without conflicting with November&apos;s monthly installment limit.
-                          </p>
-                          <div>
-                            <label className="block text-[10px] font-bold text-amber-900 uppercase tracking-wider mb-1">
-                              Historical Reason / Audit Note *
-                            </label>
-                            <input
-                              type="text"
-                              value={historicalReason}
-                              onChange={(e) => setHistoricalReason(e.target.value)}
-                              placeholder="e.g. Diwali scheme launch payment prior to system registration"
-                              className="w-full px-3 py-1.5 bg-white border border-amber-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
-                            />
-                          </div>
+                      {/* Overdue Settlement Notice (No invented historical date or reason needed) */}
+                      {overdueInstallments.length > 0 && selectedInstallmentObjects.some((i) => i.calendar_month < currentMonthStr) && (
+                        <div className="p-2.5 bg-blue-50/70 rounded-xl border border-blue-200/80 text-[11px] text-blue-900 flex items-start gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-blue-600 shrink-0 mt-0.5" />
+                          <span>
+                            Overdue installment(s) will be settled with today&apos;s actual collection date in Asia/Kolkata while preserving each installment&apos;s original calendar month and scheme maturity date.
+                          </span>
                         </div>
                       )}
 
@@ -1802,12 +2197,16 @@ export default function RecordInstallmentDrawer({
                       <div className="grid grid-cols-2 gap-3">
                         <div>
                           <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            Amount (Fixed)
+                            {selectedInstallmentObjects.length > 1 ? 'Total Collection Amount' : 'Amount (Fixed)'}
                           </label>
                           <input
                             type="text"
                             disabled
-                            value="₹ 1,000"
+                            value={
+                              selectedInstallmentObjects.length > 1
+                                ? `₹ ${totalCollectionAmount.toLocaleString('en-IN')}`
+                                : '₹ 1,000'
+                            }
                             className="w-full px-3.5 py-2 text-xs font-bold text-slate-900 rounded-xl border border-slate-200 bg-slate-100"
                           />
                         </div>
@@ -1820,6 +2219,7 @@ export default function RecordInstallmentDrawer({
                             type="date"
                             value={paymentDate}
                             onChange={(e) => setPaymentDate(e.target.value)}
+                            max={resolveDrawerTodayDate()}
                             className="w-full px-3.5 py-2 text-xs font-semibold text-slate-900 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                           />
                         </div>
@@ -1936,7 +2336,11 @@ export default function RecordInstallmentDrawer({
               ) : (
                 <>
                   <CreditCard className="w-4 h-4" />
-                  <span>Record Installment</span>
+                  <span>
+                    {resolvedSelectedNumbers.length > 1
+                      ? `Collect ${resolvedSelectedNumbers.length} Installments (${formatCurrency(totalCollectionAmount)})`
+                      : `Record Installment (${formatCurrency(totalCollectionAmount)})`}
+                  </span>
                 </>
               )}
             </button>

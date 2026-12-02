@@ -28,7 +28,7 @@ import {
   Trash2,
   PlusCircle,
 } from 'lucide-react';
-import { formatCurrency, formatDate, formatMonthYear } from '@/lib/formatters';
+import { formatCurrency, formatDate, formatMonthYear, getKolkataCurrentMonthStr } from '@/lib/formatters';
 import { getSupabaseBrowserClient } from '@/lib/supabase/client';
 import RecordInstallmentDrawer from '@/components/modals/RecordInstallmentDrawer';
 import EditCustomerModal from '@/components/modals/EditCustomerModal';
@@ -474,6 +474,20 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
   const remainingAmount = Math.max(0, (totalMonths * (scheme?.monthly_installment_amount || 1000)) - paidAmount);
   const progressPercentage = totalMonths > 0 ? ((paidCount / totalMonths) * 100).toFixed(1) : '0';
   const nextPendingInstallment = installments.find((i) => i.status === 'PENDING');
+  const currentMonthStr = getKolkataCurrentMonthStr();
+  const overdueInstallments = installments.filter(
+    (i) => i.status === 'PENDING' && i.calendar_month < currentMonthStr
+  );
+  const currentDueInstallment = installments.find(
+    (i) => i.status === 'PENDING' && i.calendar_month === currentMonthStr
+  );
+  const eligibleDueInstallments = installments.filter(
+    (i) => i.status === 'PENDING' && i.calendar_month <= currentMonthStr
+  );
+  const totalEligibleDueAmount = eligibleDueInstallments.reduce(
+    (sum, i) => sum + (Number(i.installment_amount) || scheme?.monthly_installment_amount || 1000),
+    0
+  );
   const isMatured = scheme?.status === 'MATURED' || scheme?.status === 'COMPLETED' || paidCount === 12;
 
 
@@ -855,6 +869,35 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
                 </div>
               </div>
 
+              {/* Overdue / Due Summary Banner */}
+              {scheme.status === 'ACTIVE' && overdueInstallments.length > 0 && (
+                <div className="p-3.5 rounded-xl bg-rose-50/80 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-rose-900 flex items-center gap-1.5">
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      <span>
+                        {overdueInstallments.length} Overdue Installment{overdueInstallments.length > 1 ? 's' : ''}
+                        {currentDueInstallment ? ' + Current Month Due' : ''}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-rose-800">
+                      Unpaid months up to {formatMonthYear(currentMonthStr)}:{' '}
+                      <strong>
+                        {eligibleDueInstallments
+                          .map((i) => `#${i.installment_number} (${formatMonthYear(i.calendar_month)})`)
+                          .join(', ')}
+                      </strong>
+                    </div>
+                  </div>
+                  <div className="text-left sm:text-right shrink-0">
+                    <span className="text-[10px] font-bold uppercase text-rose-700 block">Total Due Now</span>
+                    <span className="font-mono font-bold text-base text-rose-900">
+                      {formatCurrency(totalEligibleDueAmount)}
+                    </span>
+                  </div>
+                </div>
+              )}
+
               {/* Action Buttons */}
               <div className="pt-2 flex flex-wrap items-center gap-3">
                 {scheme.status === 'ACTIVE' && nextPendingInstallment && (
@@ -863,7 +906,11 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
                     className="px-5 py-2.5 rounded-xl royal-button font-bold text-xs flex items-center gap-2 cursor-pointer"
                   >
                     <CreditCard className="w-4 h-4" />
-                    <span>Record Installment #{nextPendingInstallment.installment_number}</span>
+                    <span>
+                      {eligibleDueInstallments.length > 1
+                        ? `Collect Installments #${eligibleDueInstallments[0].installment_number}–#${eligibleDueInstallments[eligibleDueInstallments.length - 1].installment_number} (${formatCurrency(totalEligibleDueAmount)})`
+                        : `Record Installment #${nextPendingInstallment.installment_number}`}
+                    </span>
                   </button>
                 )}
 
@@ -911,6 +958,8 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
             {installments.map((inst) => {
               const isPaid = inst.status === 'PAID';
+              const isOverdue = !isPaid && inst.calendar_month < currentMonthStr;
+              const isCurrentDue = !isPaid && inst.calendar_month === currentMonthStr;
 
               return (
                 <div
@@ -918,20 +967,32 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
                   className={`p-4 rounded-xl border transition ${
                     isPaid
                       ? 'bg-emerald-50/40 border-emerald-200'
+                      : isOverdue
+                      ? 'bg-rose-50/50 border-rose-200'
+                      : isCurrentDue
+                      ? 'bg-amber-50/40 border-amber-200'
                       : 'bg-slate-50 border-slate-200'
                   }`}
                 >
                   <div className="flex items-center justify-between mb-2">
                     <span className="font-mono text-xs font-bold text-slate-800">
-                      Month #{inst.installment_number}
+                      Month #{inst.installment_number} • {formatMonthYear(inst.calendar_month)}
                     </span>
                     {isPaid ? (
                       <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded">
                         <CheckCircle2 className="w-3 h-3" /> PAID
                       </span>
+                    ) : isOverdue ? (
+                      <span className="text-[10px] font-bold text-rose-700 bg-rose-100/80 px-2 py-0.5 rounded">
+                        OVERDUE
+                      </span>
+                    ) : isCurrentDue ? (
+                      <span className="text-[10px] font-bold text-amber-800 bg-amber-100/80 px-2 py-0.5 rounded">
+                        CURRENT DUE
+                      </span>
                     ) : (
-                      <span className="text-[10px] font-bold text-amber-700 bg-amber-100/80 px-2 py-0.5 rounded">
-                        PENDING
+                      <span className="text-[10px] font-bold text-slate-600 bg-slate-200/70 px-2 py-0.5 rounded">
+                        UPCOMING
                       </span>
                     )}
                   </div>
@@ -942,6 +1003,8 @@ export default function CustomerDetailPage({ params }: CustomerDetailPageProps) 
                   <div className="text-[11px] text-slate-500 mt-1">
                     {isPaid
                       ? `Paid on ${formatDate(inst.paid_date)}`
+                      : isOverdue
+                      ? `Missed due date ${formatDate(inst.due_date)}`
                       : `Due on ${formatDate(inst.due_date)}`}
                   </div>
                 </div>

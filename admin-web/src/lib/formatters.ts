@@ -43,11 +43,44 @@ export function formatDate(dateString: string | null | undefined, format: 'short
 }
 
 /**
+ * Returns today's YYYY-MM-DD date in Asia/Kolkata timezone.
+ */
+export function getKolkataTodayDateStr(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().split('T')[0];
+  }
+}
+
+/**
+ * Returns current calendar month start (YYYY-MM-01) in Asia/Kolkata timezone.
+ */
+export function getKolkataCurrentMonthStr(): string {
+  return `${getKolkataTodayDateStr().slice(0, 7)}-01`;
+}
+
+/**
  * Formats an ISO date/time string to Month Year display format (e.g. Jan 2023)
  */
 export function formatMonthYear(dateString: string | null | undefined): string {
   if (!dateString) return '—';
-  const date = new Date(dateString);
+  const trimmed = dateString.trim();
+  const ymdMatch = trimmed.match(/^(\d{4})-(\d{2})(?:-(\d{2}))?$/);
+  if (ymdMatch) {
+    const year = Number(ymdMatch[1]);
+    const monthIdx = Number(ymdMatch[2]) - 1;
+    const date = new Date(year, monthIdx, 1);
+    if (!isNaN(date.getTime())) {
+      return date.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+    }
+  }
+  const date = new Date(trimmed);
   if (isNaN(date.getTime())) return '—';
   return date.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
 }

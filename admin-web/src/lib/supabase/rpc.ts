@@ -16,6 +16,8 @@ import {
   EnrollCustomerSchemeResult,
   RecordInstallmentPaymentParams,
   RecordInstallmentPaymentResult,
+  RecordInstallmentPaymentsBulkParams,
+  RecordInstallmentPaymentsBulkResult,
   RecordSchemeRedemptionParams,
   RecordSchemeRedemptionResult,
   ProcessEmergencyRefundParams,
@@ -186,6 +188,48 @@ export async function recordInstallmentPayment(
     return { data: data as RecordInstallmentPaymentResult, error: null };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to record installment payment.';
+    return { data: null, error: message };
+  }
+}
+
+/**
+ * Atomically records multiple consecutive unpaid installments (e.g. overdue + current month)
+ * in a single database transaction with shared collection reference and individual receipts.
+ */
+export async function recordInstallmentPaymentsBulk(
+  params: RecordInstallmentPaymentsBulkParams
+): Promise<RpcResponse<RecordInstallmentPaymentsBulkResult>> {
+  const guard = checkMaintenanceGuard<RecordInstallmentPaymentsBulkResult>('recordInstallmentPaymentsBulk');
+  if (guard) return guard;
+
+  try {
+    const supabase = getSupabaseBrowserClient();
+    const { data, error } = await supabase.rpc('record_installment_payments_bulk', {
+      p_scheme_id: params.p_scheme_id,
+      p_installment_numbers: params.p_installment_numbers,
+      p_payment_method: params.p_payment_method,
+      p_transaction_reference: params.p_transaction_reference || null,
+      p_notes: params.p_notes || null,
+      p_actual_payment_date: params.p_actual_payment_date || null,
+      p_idempotency_key: params.p_idempotency_key || null,
+    });
+
+    if (error) {
+      return {
+        data: null,
+        error: error.message,
+        rawError: {
+          message: error.message,
+          code: error.code,
+          details: error.details,
+          hint: error.hint,
+        },
+      };
+    }
+
+    return { data: data as RecordInstallmentPaymentsBulkResult, error: null };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to record bulk installment payments.';
     return { data: null, error: message };
   }
 }
